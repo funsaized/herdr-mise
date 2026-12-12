@@ -27,7 +27,7 @@ New to Herdr? [Install Herdr](https://github.com/herdrdev/herdr#install)
 
 For a standalone install, use Homebrew or the
 [installer](docs/operations.md#standalone-installer) for
-[v0.7.0](https://github.com/funsaized/herdr-mise/releases/tag/v0.7.0).
+[v0.8.0](https://github.com/funsaized/herdr-mise/releases/tag/v0.8.0).
 
 ```sh
 brew install funsaized/tap/herdr-mise
