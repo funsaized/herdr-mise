@@ -26,11 +26,11 @@ time = { version = "0.3.55", features = ["formatting", "macros", "parsing"] }
 unicode-segmentation = "1"
 
 [dev-dependencies]
-jsonschema = "0.64.1"
+jsonschema = "0.65.0"
 tempfile = "3"
 tokio = { version = "1", features = ["full", "test-util"] }
 toml = "1.1"
 tower = { version = "0.5", features = ["util"] }
 
 [build-dependencies]
-walkdir = "2"
+walkdir = "3"
