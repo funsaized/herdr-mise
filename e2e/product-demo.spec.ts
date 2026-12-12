@@ -110,93 +110,86 @@ test("product capture actions inspect fixture locators and scope workspaces by s
 }) => {
   test.setTimeout(120_000);
   const initial = JSON.parse(
-      await readFile(
-        join(
-          process.cwd(),
-          "server/tests/fixtures/snapshot-workspace-scope.json",
-        ),
-        "utf8",
+    await readFile(
+      join(
+        process.cwd(),
+        "server/tests/fixtures/snapshot-workspace-scope.json",
       ),
+      "utf8",
     ),
-    fixture = await startFixtureApp({
-      prefix: "herdr-mise-product-scope-",
-      snapshot: initial,
-    });
-  try {
-    await page.setViewportSize({ width: 1280, height: 720 });
-    await page.goto(`${fixture.appUrl}/?stats`);
+  );
+  await using fixture = await startFixtureApp({
+    snapshot: initial,
+  });
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.goto(`${fixture.appUrl}/?stats`);
 
-    const selector = page.getByRole("combobox", { name: "Workspace" });
-    await expect(selector).toHaveValue("");
-    const options = await selector.locator("option").evaluateAll((items) =>
-      items.map((item) => ({
-        value: (item as HTMLOptionElement).value,
-        label: item.textContent ?? "",
-      })),
-    );
-    // Duplicate labels stay distinct because the control keys off stable IDs.
-    expect(options).toEqual(
-      expect.arrayContaining([
-        { value: "", label: "All" },
-        { value: "scope-workspace-one", label: "duplicate (aceone)" },
-        { value: "scope-workspace-two", label: "duplicate (acetwo)" },
-        { value: "scope-workspace-empty", label: "empty" },
-      ]),
-    );
+  const selector = page.getByRole("combobox", { name: "Workspace" });
+  await expect(selector).toHaveValue("");
+  const options = await selector.locator("option").evaluateAll((items) =>
+    items.map((item) => ({
+      value: (item as HTMLOptionElement).value,
+      label: item.textContent ?? "",
+    })),
+  );
+  // Duplicate labels stay distinct because the control keys off stable IDs.
+  expect(options).toEqual(
+    expect.arrayContaining([
+      { value: "", label: "All" },
+      {
+        value: "scope-workspace-one",
+        label: "duplicate (scope-workspace-one)",
+      },
+      {
+        value: "scope-workspace-two",
+        label: "duplicate (scope-workspace-two)",
+      },
+      { value: "scope-workspace-empty", label: "empty" },
+    ]),
+  );
 
-    // The real Rust fixture boundary surfaces the exact pane locator.
-    await inspectProductStation(
-      page,
-      { name: "scope-blocked", paneId: "scope-pane-two" },
-      "product-fixture",
-    );
-    await page.keyboard.press("Escape");
-    await expect(
-      page.getByRole("complementary", { name: "scope-blocked details" }),
-    ).toHaveCount(0);
+  // The real Rust fixture boundary surfaces the exact pane locator.
+  await inspectProductStation(
+    page,
+    { name: "scope-blocked", paneId: "scope-pane-two" },
+    "product-fixture",
+  );
+  await page.keyboard.press("Escape");
+  await expect(
+    page.getByRole("complementary", { name: "scope-blocked details" }),
+  ).toHaveCount(0);
 
-    // Selecting by stable ID despite duplicated labels keeps blocked attention
-    // recoverable, not hidden.
-    await selectProductWorkspace(
-      page,
-      "scope-workspace-one",
-      "product-fixture",
-    );
-    await expect(
-      page.getByRole("button", { name: /scope-blocked, Blocked/ }),
-    ).toHaveCount(0);
-    await expect(
-      page.getByRole("button", { name: "1 blocked elsewhere — Show all" }),
-    ).toBeVisible();
+  // Selecting by stable ID despite duplicated labels keeps blocked attention
+  // recoverable, not hidden.
+  await selectProductWorkspace(page, "scope-workspace-one", "product-fixture");
+  await expect(
+    page.getByRole("button", { name: /scope-blocked, Blocked/ }),
+  ).toHaveCount(0);
+  await expect(
+    page.getByRole("button", { name: "1 blocked elsewhere — Show all" }),
+  ).toBeVisible();
 
-    // An empty workspace is explicit, not silently blank.
-    await selectProductWorkspace(
-      page,
-      "scope-workspace-empty",
-      "product-fixture",
-    );
-    await expect(
-      page.getByRole("status").filter({ hasText: "No agents in empty" }),
-    ).toBeVisible();
-    await expect(
-      page.getByRole("button", { name: /scope-working, Working/ }),
-    ).toHaveCount(0);
-    await expect(
-      page.getByRole("button", { name: /scope-blocked, Blocked/ }),
-    ).toHaveCount(0);
+  // An empty workspace is explicit, not silently blank.
+  await selectProductWorkspace(
+    page,
+    "scope-workspace-empty",
+    "product-fixture",
+  );
+  await expect(
+    page.getByRole("status").filter({ hasText: "No agents in empty" }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: /scope-working, Working/ }),
+  ).toHaveCount(0);
+  await expect(
+    page.getByRole("button", { name: /scope-blocked, Blocked/ }),
+  ).toHaveCount(0);
 
-    // The blocked workspace is still selectable by ID after the empty scope.
-    await selectProductWorkspace(
-      page,
-      "scope-workspace-two",
-      "product-fixture",
-    );
-    await expect(
-      page.getByRole("button", { name: /scope-blocked, Blocked/ }),
-    ).toBeAttached();
-  } finally {
-    await fixture.close();
-  }
+  // The blocked workspace is still selectable by ID after the empty scope.
+  await selectProductWorkspace(page, "scope-workspace-two", "product-fixture");
+  await expect(
+    page.getByRole("button", { name: /scope-blocked, Blocked/ }),
+  ).toBeAttached();
 });
 
 test("product storyboard renders captioned demo checkpoints without publishing media", async ({

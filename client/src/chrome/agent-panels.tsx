@@ -1,10 +1,11 @@
 import {
+  memo,
   useCallback,
   useState,
   type CSSProperties,
   type ReactNode,
 } from "react";
-import { workspaceDisplayName } from "../scene/geometry";
+import { compactIdentity, workspaceDisplayName } from "../scene/geometry";
 import type { SceneHit } from "../scene/kitchen-scene";
 import {
   humanStateWords,
@@ -14,7 +15,7 @@ import {
 } from "../state/semantic-stations";
 import {
   HISTORY_LIMIT,
-  type AgentMachine,
+  type ObservedAgent,
   type BoardEntry,
   type StatePeriod,
 } from "../state/store";
@@ -23,18 +24,18 @@ import { formatDuration } from "./duration";
 import { FocusedPanel, type PanelAnchor } from "./panel-support";
 import { useClock } from "./use-clock";
 
-const stateLabels = {
-  idle: "IDLE — PREPPING",
-  working: "WORKING — ON THE FIRE",
-  blocked: "BLOCKED — WAITING",
-  done: "DONE — PLATED",
-  ended: "86'D — SESSION ENDED",
-} as const;
+function stationAt(agent: ObservedAgent, hit?: SceneHit): SemanticAgent {
+  return {
+    ...agent,
+    blockedPlacement:
+      agent.state === "blocked" ? hit?.blockedPlacement : undefined,
+  };
+}
 
-function stateColor(agent: AgentMachine) {
-  if (agent.targetState === "blocked") return tokens.semantic.blocked;
-  if (agent.targetState === "working") return tokens.semantic.flame;
-  if (agent.targetState === "done") return tokens.semantic.done;
+function stateColor(state: StatePeriod["state"]) {
+  if (state === "blocked") return tokens.semantic.blocked;
+  if (state === "working") return tokens.semantic.flame;
+  if (state === "done") return tokens.semantic.done;
   return tokens.scene.muted;
 }
 
@@ -42,38 +43,31 @@ export function Tooltip({
   agent,
   hit,
 }: {
-  agent: AgentMachine;
+  agent: ObservedAgent;
   hit: SceneHit;
 }) {
   const now = useClock(true),
-    observation = currentObservation(agent),
-    below = hit.rect.y < tokens.tooltipPlacement.topEdgeThreshold,
     style = {
-      "--tooltipAnchor": `${hit.rect.x + hit.rect.width / 2}px`,
-      top: below
-        ? hit.rect.y + hit.rect.height + tokens.tooltipPlacement.gap
-        : Math.max(
-            tokens.tooltipPlacement.gap,
-            hit.rect.y - tokens.tooltipPlacement.gap,
-          ),
+      "--tooltipAnchor": hit.rect.x + hit.rect.width / 2 + "px",
+      top: hit.rect.y,
     } as CSSProperties;
   return (
     <div
       id={`station-tooltip-${encodeURIComponent(agent.id)}`}
       className="stationTooltip"
-      data-placement={below ? "below" : "above"}
       style={style}
       role="tooltip"
     >
-      <strong>{agent.name}</strong>
-      <span>{placementStateWords(agent, hit)}</span>
+      <strong>
+        <bdi>{agent.name}</bdi>
+        {agent.paneId && (
+          <bdi dir="ltr">{compactIdentity(agent.paneId, 11)}</bdi>
+        )}
+      </strong>
+      <span>{semanticStateWords(stationAt(agent, hit))}</span>
       <time>
-        {observation.paused
-          ? "Observation paused"
-          : `${formatDuration(now - observation.startedAt)} observed`}
+        {formatDuration(now - Date.parse(agent.stateEnteredAt))} observed
       </time>
-      <span>Mise time {formatDuration(agent.session.runtimeMs)}</span>
-      <span>Upstream age unavailable</span>
     </div>
   );
 }
@@ -95,68 +89,31 @@ function Fact({
   );
 }
 
-function HistoryStrip({
-  history,
-  now,
-}: {
-  history: readonly StatePeriod[];
-  now: number;
-}) {
-  const start = history[0]?.startedAt ?? now,
-    total = Math.max(1, now - start);
-  return (
-    <section className="sessionHistory" aria-label="Observed in Mise">
-      <h3>OBSERVED IN MISE</h3>
-      <p>
-        Starts with this page and resets on reload. Latest {HISTORY_LIMIT}{" "}
-        entries retained; disconnected time is marked as gaps.
-      </p>
-      <ul className="historyStrip" aria-label="Mise observation history">
-        {history.map((period, index) => {
-          const end = history[index + 1]?.startedAt ?? now,
-            width = Math.max(1, ((end - period.startedAt) / total) * 100),
-            label = historyLabel(period.state),
-            boundary = `${new Date(period.startedAt).toISOString()} to ${
-              index + 1 < history.length ? new Date(end).toISOString() : "now"
-            }`;
-          return (
-            <li
-              key={`${period.state}-${period.startedAt}-${index}`}
-              data-state={period.state}
-              style={{
-                width: `${width}%`,
-                background:
-                  period.state === "unknown" || period.state === "gap"
-                    ? undefined
-                    : historyColor(period.state),
-              }}
-              title={label}
-              aria-label={`${label} period ${index + 1}, ${boundary}`}
-            >
-              <span>{historyShortLabel(period.state)}</span>
-            </li>
-          );
-        })}
-      </ul>
-      <div className="historyTimes">
-        <time>
-          {new Date(start).toLocaleTimeString([], {
-            hour: "2-digit",
-            minute: "2-digit",
-          })}
-        </time>
-        <span>now</span>
-      </div>
-    </section>
-  );
-}
+const localTime = new Intl.DateTimeFormat(undefined, { timeStyle: "medium" });
 
-function historyColor(state: StatePeriod["state"]) {
-  if (state === "blocked") return tokens.semantic.blocked;
-  if (state === "working") return tokens.semantic.flame;
-  if (state === "done") return tokens.semantic.done;
-  return tokens.scene.ticketDone;
-}
+const ObservationHistory = memo(function ObservationHistory({
+  history,
+}: Pick<ObservedAgent, "history">) {
+  return (
+    <details className="sessionHistory" aria-label="Observed in Mise">
+      <summary>Recent activity</summary>
+      <p>
+        This tab keeps up to {HISTORY_LIMIT} observations until reload. Gaps
+        mark lost connections. Mise time starts when Mise first sees this cook.
+      </p>
+      <ul aria-label="Mise observation history">
+        {[...history].reverse().map(({ state, startedAt }, index) => (
+          <li key={index}>
+            <time dateTime={new Date(startedAt).toISOString()}>
+              {localTime.format(startedAt)}
+            </time>
+            {historyLabel(state)}
+          </li>
+        ))}
+      </ul>
+    </details>
+  );
+});
 
 function historyLabel(state: StatePeriod["state"]) {
   if (state === "unknown") return "Unknown state";
@@ -164,23 +121,17 @@ function historyLabel(state: StatePeriod["state"]) {
   return humanStateWords[state];
 }
 
-function historyShortLabel(state: StatePeriod["state"]) {
-  if (state === "unknown") return "UNKNOWN";
-  if (state === "gap") return "GAP";
-  return state.toUpperCase();
+function TicketCount({
+  session,
+  label,
+}: {
+  session: ObservedAgent["session"];
+  label: string;
+}) {
+  return (session.ticketsAvailable ?? session.tickets > 0) ? (
+    <Fact label={label}>{session.tickets}</Fact>
+  ) : null;
 }
-
-function currentObservation(agent: AgentMachine) {
-  const latest = agent.history.at(-1),
-    observed = latest?.state === "gap" ? agent.history.at(-2) : latest;
-  return {
-    paused: latest?.state === "gap",
-    startedAt: observed?.startedAt ?? agent.transitionStartedAt,
-  };
-}
-
-const availableTickets = (value: number, available?: boolean) =>
-  (available ?? value > 0) ? value : "Unavailable";
 
 function inspectionText(value?: string) {
   const sanitized = Array.from(value ?? "")
@@ -192,63 +143,80 @@ function inspectionText(value?: string) {
   return sanitized.trim() ? sanitized : "Unavailable";
 }
 
+const copyFeedback = {
+  pending: { label: "…", message: "Copying…" },
+  copied: { label: "Copied", message: "Locator copied" },
+  failed: {
+    label: "Failed",
+    message: "Copy failed. Select and copy the locator manually.",
+  },
+};
+
 export function DetailCard({
   agent,
   hit,
   onClose,
 }: {
-  agent: AgentMachine;
+  agent: ObservedAgent;
   hit?: SceneHit;
   onClose(): void;
 }) {
   const now = useClock(true),
-    observation = currentObservation(agent),
-    color = stateColor(agent),
-    [copyResult, setCopyResult] = useState({
-      locator: "",
-      status: "",
-      attempt: 0,
-    }),
-    copyStatus = copyResult.locator === agent.paneId ? copyResult.status : "";
+    station = stationAt(agent, hit),
+    placement = station.blockedPlacement,
+    queued = placement && placement.queueTotal > 1,
+    [copyResult, setCopyResult] = useState<{
+      locator: string;
+      attempt: number;
+      status: keyof typeof copyFeedback;
+    }>(),
+    status =
+      copyResult?.locator === agent.paneId ? copyResult?.status : undefined,
+    feedback = status && copyFeedback[status],
+    copying = status === "pending";
   const copyLocator = async () => {
-    if (!agent.paneId) return;
-    const locator = agent.paneId;
+    if (!agent.paneId || copying) return;
+    const pending = {
+      locator: agent.paneId,
+      attempt: (copyResult?.attempt ?? 0) + 1,
+      status: "pending" as const,
+    };
+    setCopyResult(pending);
+    let result: "copied" | "failed" = "copied";
     try {
-      await navigator.clipboard.writeText(locator);
-      setCopyResult((previous) => ({
-        locator,
-        status: "Locator copied",
-        attempt: previous.attempt + 1,
-      }));
+      await navigator.clipboard.writeText(pending.locator);
     } catch {
-      setCopyResult((previous) => ({
-        locator,
-        status: "Copy failed. Select and copy the locator manually.",
-        attempt: previous.attempt + 1,
-      }));
+      result = "failed";
     }
+    setCopyResult((current) =>
+      current === pending ? { ...pending, status: result } : current,
+    );
   };
   return (
     <FocusedPanel label={`${agent.name} details`} anchor={hit?.rect}>
       <PanelHeader
         name={agent.name}
-        label={
+        label={[
+          semanticStateWords(station),
+          queued && semanticQueueWords(station),
+        ]
+          .filter(Boolean)
+          .join(" · ")
+          .toUpperCase()}
+        compact={
           agent.stateKnown === false
-            ? "UNKNOWN — AT PREP"
-            : placementStateLabel(agent, hit)
+            ? "UNKNOWN"
+            : agent.state.toUpperCase() +
+              (queued
+                ? ` · ${placement.queueOrdinal}/${placement.queueTotal}`
+                : "")
         }
-        color={color}
+        color={stateColor(agent.state)}
         onClose={onClose}
       />
       <div className="facts">
-        <Fact label="Workspace" mono>
-          {inspectionText(workspaceDisplayName(agent.workspace))}
-        </Fact>
-        <Fact label="Agent kind" mono>
-          {inspectionText(agent.agentKind)}
-        </Fact>
         <div className="fact locatorFact">
-          <span>Pane locator</span>
+          <span>Pane</span>
           <b className="mono">
             <span
               className="locatorValue"
@@ -265,36 +233,46 @@ export function DetailCard({
               <button
                 className="copyLocator"
                 aria-label="Copy locator"
+                title={feedback?.message}
+                aria-disabled={copying}
+                aria-busy={copying}
                 onClick={() => void copyLocator()}
               >
-                Copy
+                {feedback?.label ?? "Copy"}
               </button>
             )}
           </b>
         </div>
-        <Fact label="Observation age">
-          {observation.paused
+        <Fact label="Workspace" mono>
+          {inspectionText(workspaceDisplayName(agent.workspace))}
+        </Fact>
+        <Fact label="Agent kind" mono>
+          {inspectionText(agent.agentKind)}
+        </Fact>
+        <Fact
+          label={
+            agent.state === "blocked" ? "Observed wait" : "State age in Mise"
+          }
+        >
+          {agent.history.at(-1)?.state === "gap"
             ? "Paused during gap"
-            : formatDuration(now - observation.startedAt)}
+            : formatDuration(now - Date.parse(agent.stateEnteredAt))}
         </Fact>
         <Fact label="Mise time">{formatDuration(agent.session.runtimeMs)}</Fact>
-        <Fact label="Upstream session age">Unavailable</Fact>
-        <Fact label="Tickets this session">
-          {availableTickets(
-            agent.session.tickets,
-            agent.session.ticketsAvailable,
-          )}
-        </Fact>
+        <TicketCount session={agent.session} label="Tickets this session" />
       </div>
-      <div className="copyStatus" aria-live="polite" aria-atomic="true">
-        {copyStatus && (
-          <span className="copyStatusAttempt">
-            Attempt {copyResult.attempt}:{" "}
-          </span>
+      <div
+        className="copyStatus visuallyHidden"
+        aria-live="polite"
+        aria-atomic="true"
+      >
+        {feedback && (
+          <>
+            <span>Attempt {copyResult?.attempt}:</span> {feedback.message}
+          </>
         )}
-        {copyStatus}
       </div>
-      <HistoryStrip history={agent.history} now={now} />
+      <ObservationHistory history={agent.history} />
     </FocusedPanel>
   );
 }
@@ -309,14 +287,7 @@ export function SessionSummary({
   onClose(): void;
 }) {
   const ended = new Date(entry.endedAt),
-    color =
-      entry.finalState === "blocked"
-        ? tokens.semantic.blocked
-        : entry.finalState === "working"
-          ? tokens.semantic.flame
-          : entry.finalState === "done"
-            ? tokens.semantic.done
-            : tokens.scene.muted;
+    color = stateColor(entry.finalState);
   const resolveAnchor = useCallback(
     () => boardPanelAnchor(entry.id, hit?.rect),
     [entry.id, hit?.rect],
@@ -329,19 +300,18 @@ export function SessionSummary({
       <PanelHeader
         name={entry.name}
         label="86'D — SESSION ENDED"
+        compact="ENDED"
         color={tokens.scene.muted}
         onClose={onClose}
       />
       <div className="facts">
-        <Fact label="Mise time">{formatDuration(entry.runtimeMs)}</Fact>
-        <Fact label="Tickets served">
-          {availableTickets(entry.tickets, entry.ticketsAvailable)}
-        </Fact>
+        <Fact label="Mise time">{formatDuration(entry.session.runtimeMs)}</Fact>
+        <TicketCount session={entry.session} label="Tickets served" />
         <Fact label="Ended at">
           {ended.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
         </Fact>
         <Fact label="Final state">
-          <span style={{ color }}>{humanStateWords[entry.finalState]}</span>
+          <span style={{ color }}>{historyLabel(entry.finalState)}</span>
         </Fact>
       </div>
     </FocusedPanel>
@@ -356,55 +326,40 @@ function elementAnchor(element: HTMLElement): PanelAnchor {
 // Prefer the freezer row that opened this summary, then its scene spirit hit,
 // then the freezer toggle as a last anchor so the panel never free-floats.
 function boardPanelAnchor(
-  id: string,
+  id: number,
   hitRect?: SceneHit["rect"],
 ): PanelAnchor | null {
   if (typeof document === "undefined") return hitRect ?? null;
-  const row = [
-    ...document.querySelectorAll<HTMLElement>(
-      ".freezerInspector [data-agent-id]",
-    ),
-  ].find((element) => element.dataset.agentId === id);
+  const row = document.querySelector<HTMLElement>(
+    '.freezerInspector [data-lifetime-id="' + id + '"]',
+  );
   if (row) return elementAnchor(row);
   if (hitRect) return hitRect;
   const trigger = document.querySelector<HTMLElement>(".freezerTrigger");
   return trigger ? elementAnchor(trigger) : null;
 }
 
-function placementStateWords(agent: AgentMachine, hit?: SceneHit) {
-  const semanticAgent: SemanticAgent = {
-      ...agent,
-      blockedPlacement:
-        agent.targetState === "blocked" ? hit?.blockedPlacement : undefined,
-    },
-    queue = semanticQueueWords(semanticAgent);
-  return `${semanticStateWords(semanticAgent)}${queue ? ` · ${queue}` : ""}`;
-}
-
-function placementStateLabel(agent: AgentMachine, hit?: SceneHit) {
-  return agent.targetState === "blocked"
-    ? placementStateWords(agent, hit).toUpperCase()
-    : stateLabels[agent.targetState];
-}
-
 function PanelHeader({
   name,
   label,
+  compact,
   color,
   onClose,
 }: {
   name: string;
   label: string;
+  compact: string;
   color: string;
   onClose(): void;
 }) {
   return (
     <header className="panelHeader">
       <div>
-        <h2>{name}</h2>
-        <div className="stateChip">
-          <i style={{ background: color }} />
-          <span style={{ color }}>{label}</span>
+        <h2 title={name}>{name}</h2>
+        <div className="stateChip" style={{ color }}>
+          <i />
+          <span>{label}</span>
+          <span>{compact}</span>
         </div>
       </div>
       <button onClick={onClose} aria-label="Close panel">

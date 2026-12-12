@@ -13,9 +13,11 @@ export default defineConfig({
             name: "firefox",
             use: {
               browserName: "firefox" as const,
-              firefoxUserPrefs: {
-                "webgl.force-enabled": true,
-                "webgl.disabled": false,
+              launchOptions: {
+                firefoxUserPrefs: {
+                  "webgl.force-enabled": true,
+                  "webgl.disabled": false,
+                },
               },
             },
             testMatch: "**/critical-accessibility.spec.ts",

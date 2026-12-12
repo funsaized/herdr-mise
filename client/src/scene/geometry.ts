@@ -1,4 +1,5 @@
-import type { AgentMachine } from "../state/store";
+import { CanvasTextMetrics } from "pixi.js";
+import type { ObservedAgent } from "../state/store";
 import { tokens } from "../theme/tokens";
 import type { Rect, SceneLayout } from "./layout";
 
@@ -26,30 +27,57 @@ export function workspaceDisplayName(workspace: string) {
   );
 }
 
-export function stationWorkspaceLabel(workspace: string) {
-  return {
-    text: workspaceDisplayName(workspace).toUpperCase(),
-    signature: workspace,
-  };
-}
+const characters = CanvasTextMetrics.graphemeSegmenter;
 
 export function compactPixelText(value: string, maxCharacters = 30) {
-  const text = Array.from(value.trim());
-  if (text.length <= maxCharacters) return text.join("");
+  value = value.trim();
+  if (value.length <= maxCharacters) return value;
+  const text = characters(value);
+  if (text.length <= maxCharacters) return value;
   if (maxCharacters <= 3) return ".".repeat(Math.max(0, maxCharacters));
   return `${text.slice(0, maxCharacters - 3).join("")}...`;
 }
 
-function compactIdentity(value: string, maxCharacters: number) {
-  const points = Array.from(value);
-  if (points.length <= maxCharacters) return value;
-  if (maxCharacters <= 1) return points.slice(-maxCharacters).join("");
-  const head = Math.floor((maxCharacters - 1) / 2);
-  return `${points.slice(0, head).join("")}…${points.slice(-(maxCharacters - head - 1)).join("")}`;
+export function compactIdentity(value: string, limit: number, ellipsis = "…") {
+  if (limit <= 0) return "";
+  if (value.length <= limit) return value;
+  const points = characters(value);
+  if (points.length <= limit) return value;
+  const space = limit - ellipsis.length;
+  if (space <= 0) return points.slice(-limit).join("");
+  const head = Math.floor(space / 2);
+  return `${points.slice(0, head).join("")}${ellipsis}${points.slice(head - space).join("")}`;
+}
+
+export function stationName(
+  agent: Pick<ObservedAgent, "name" | "workspace">,
+  limit = 30,
+  pane?: string,
+) {
+  const name = agent.name.toUpperCase(),
+    workspace = workspaceDisplayName(agent.workspace).toUpperCase(),
+    base = `${name} · ${workspace}`;
+  const fits = (text: string, room = limit) =>
+    text.length <= room || characters(text).length <= room;
+  if (pane) {
+    for (const label of [base, name]) {
+      const full = `${label} · ${pane}`;
+      if (fits(full)) return full;
+    }
+    return compactIdentity(pane, limit);
+  }
+  if (fits(base)) return base;
+  if (!fits(name))
+    return compactIdentity(
+      fits(workspace, limit - 5) ? base : name,
+      limit,
+      "...",
+    );
+  return fits(name, limit - 7) ? compactPixelText(base, limit) : name;
 }
 
 export function stationCollisionIds(
-  agents: readonly Pick<AgentMachine, "id" | "name" | "workspace">[],
+  agents: readonly Pick<ObservedAgent, "id" | "name" | "workspace">[],
 ) {
   const identities = agents.map(
       (agent) =>
@@ -65,62 +93,26 @@ export function stationCollisionIds(
   );
 }
 
-export function stationIdentityLabels(
-  agent: Pick<AgentMachine, "name" | "workspace"> &
-    Partial<Pick<AgentMachine, "id" | "paneId" | "answerReceivedUntil">>,
-  state: AgentMachine["targetState"],
+const stationStates = {
+  idle: "PREP",
+  working: "FIRE",
+  blocked: "AT THE PASS",
+  done: "PLATED",
+  ended: "86'D",
+} as const;
+
+export function stationStatus(
+  agent: Pick<ObservedAgent, "state" | "stateKnown"> &
+    Partial<Pick<ObservedAgent, "answerReceivedUntil">>,
   now = Date.now(),
-  maxCharacters = 30,
-  blockedPlacement?: Pick<
-    BlockedPlacement,
-    "kind" | "queueOrdinal" | "queueTotal"
-  >,
-  colliding = false,
+  placement?: Pick<BlockedPlacement, "kind">,
 ) {
-  const workspace = workspaceDisplayName(agent.workspace).toUpperCase(),
-    agentName = agent.name.toUpperCase(),
-    base = `${agentName} · ${workspace}`,
-    identity = colliding ? (agent.paneId ?? agent.id) : undefined,
-    identityPoints = Array.from(identity ?? ""),
-    locatorBudget = Math.max(0, maxCharacters - 1),
-    locator = identity
-      ? locatorBudget <= 3
-        ? identityPoints.slice(identityPoints.length - locatorBudget).join("")
-        : ` · ${compactIdentity(identity, locatorBudget - 3)}`
-      : "",
-    available = Math.max(0, maxCharacters - Array.from(locator).length),
-    namePoints = Array.from(agentName),
-    basePoints = Array.from(base),
-    workspacePoints = Array.from(workspace),
-    compactBase =
-      available <= 3
-        ? ".".repeat(available)
-        : basePoints.length <= available
-          ? base
-          : namePoints.length >= available
-            ? workspacePoints.length + 5 <= available
-              ? `${basePoints.slice(0, Math.floor((available - 3) / 2)).join("")}...${basePoints.slice(-Math.ceil((available - 3) / 2)).join("")}`
-              : `${namePoints.slice(0, Math.floor((available - 3) / 2)).join("")}...${namePoints.slice(-Math.ceil((available - 3) / 2)).join("")}`
-            : compactPixelText(base, available),
-    compactName = `${compactBase}${locator}`,
-    labels = {
-      idle: "PREP",
-      working: "FIRE",
-      blocked: "AT THE PASS",
-      done: "PLATED",
-      ended: "86'D",
-    } as const,
-    answered = state === "working" && (agent.answerReceivedUntil ?? 0) > now,
-    status = answered
-      ? "WORK RESUMED"
-      : state === "blocked" && blockedPlacement
-        ? `${blockedPlacement.kind === "pass" ? "AT THE PASS" : "BLOCKED AT STATION"} · ${blockedPlacement.queueOrdinal}/${blockedPlacement.queueTotal}`
-        : labels[state];
-  return {
-    name: compactName,
-    status,
-    signature: `${agent.name}:${agent.workspace}${identity ? `:${identity}` : ""}`,
-  };
+  if (agent.stateKnown === false) return "UNKNOWN · PREP";
+  if (agent.state === "working" && (agent.answerReceivedUntil ?? 0) > now)
+    return "WORK RESUMED";
+  if (agent.state === "blocked" && placement?.kind === "station")
+    return "BLOCKED";
+  return stationStates[agent.state];
 }
 
 export function doorGeometry(layout: SceneLayout, ajar: boolean) {
@@ -160,12 +152,10 @@ export function blockedPlacements(
   layout: SceneLayout,
   blockedIds: readonly string[],
   occupied: readonly BlockedPlacement[] = [],
-  globalStationIds: readonly string[] = layout.visibleIds,
 ) {
-  const blockedSet = new Set(blockedIds),
-    ordered = layout.visibleIds.filter((id) => blockedSet.has(id)),
-    globalOrder = globalStationIds.filter((id) => blockedSet.has(id)),
-    total = globalOrder.length,
+  const visible = new Map(
+      layout.stations.map((station) => [station.id, station]),
+    ),
     placements = new Map<string, BlockedPlacement>(),
     u = layout.unit,
     blocked = tokens.scene.layout.blocked,
@@ -179,152 +169,100 @@ export function blockedPlacements(
     occupiedBounds = occupied.flatMap((placement) => [
       placement.cookBounds,
       placement.ticket,
-      placement.timer,
     ]),
-    admittedBounds: Rect[] = [],
-    left = layout.pass.x + blocked.passInset * u,
+    gap = blocked.chipGap * u,
+    ticketWidth = blocked.ticketWidth * u,
     right = bell.x - blocked.passInset * u;
-  let cursor = left,
-    overflow = false;
-  ordered.forEach((id) => {
-    const station = layout.stations.find((item) => item.id === id)!,
-      scale = station.scale,
-      cookWidth = blocked.cookWidth * u * scale,
-      cookHeight = blocked.cookHeight * u * scale,
-      ticketWidth = blocked.ticketWidth * u,
-      timerWidth = blocked.timerWidth * u,
-      chipWidth = Math.max(ticketWidth, timerWidth),
-      clusterWidth = chipWidth + blocked.chipGap * u + cookWidth,
-      stationUnit = u * scale,
-      homeTicket = stationTicketGeometry("blocked", stationUnit)!,
-      stationPlacement = (): BlockedPlacement => {
-        const cook = {
-            x:
-              station.x +
-              Math.min(
-                Math.max(
-                  station.width / 2,
-                  blocked.stationCookMinX * stationUnit,
-                ),
-                station.width - cookWidth / 2,
-              ),
-            y: station.y + cookHeight,
-          },
-          timer = {
-            x:
-              station.x +
-              station.width / 2 -
-              blocked.stationTimerInset * stationUnit,
-            y: station.y + blocked.stationTimerY * stationUnit,
-            width: blocked.stationTimerWidth * stationUnit,
-            height: blocked.timerHeight * stationUnit,
-          };
-        return {
-          id,
-          kind: "station",
-          queueOrdinal: globalOrder.indexOf(id) + 1,
-          queueTotal: total,
-          cook,
-          cookBounds: {
-            x: cook.x - cookWidth / 2,
-            y: cook.y - cookHeight,
-            width: cookWidth,
-            height: cookHeight,
-          },
-          ticket: {
-            x: station.x + homeTicket.x,
-            y: station.y + homeTicket.y,
-            width: homeTicket.width,
-            height: homeTicket.height,
-          },
-          timer,
-          station,
-          bell,
-        };
-      };
-    if (!overflow) {
-      let candidate: BlockedPlacement | null = null;
-      while (cursor + clusterWidth <= right) {
-        const cook = {
-            x: cursor + chipWidth + blocked.chipGap * u + cookWidth / 2,
-            y: layout.pass.y + blocked.cookY * u,
-          },
-          next: BlockedPlacement = {
-            id,
-            kind: "pass",
-            queueOrdinal: globalOrder.indexOf(id) + 1,
-            queueTotal: total,
-            cook,
-            cookBounds: {
-              x: cook.x - cookWidth / 2,
-              y: cook.y - cookHeight,
-              width: cookWidth,
-              height: cookHeight,
-            },
-            ticket: {
-              x: cursor + (chipWidth - ticketWidth) / 2,
-              y: layout.pass.y + blocked.ticketY * u,
-              width: ticketWidth,
-              height: blocked.ticketHeight * u,
-            },
-            timer: {
-              x: cursor,
-              y: layout.pass.y + blocked.timerY * u,
-              width: timerWidth,
-              height: blocked.timerHeight * u,
-            },
-            station,
-            bell,
-          },
-          bounds = [next.cookBounds, next.ticket, next.timer];
-        if (
-          !bounds.some((bound) =>
-            [...occupiedBounds, ...admittedBounds, bell].some((other) =>
-              intersects(bound, other),
-            ),
-          )
-        ) {
-          candidate = next;
-          break;
-        }
-        cursor += blocked.chipGap * u;
-      }
-      if (candidate) {
-        placements.set(id, candidate);
-        admittedBounds.push(
-          candidate.cookBounds,
-          candidate.ticket,
-          candidate.timer,
-        );
-        cursor =
-          Math.max(
-            candidate.cookBounds.x + candidate.cookBounds.width,
-            candidate.ticket.x + candidate.ticket.width,
-            candidate.timer.x + candidate.timer.width,
-          ) +
-          blocked.chipGap * u;
+  let cursor = layout.pass.x + blocked.passInset * u;
+  // Queue position belongs to the whole workspace, space at the pass to this page.
+  blockedIds.forEach((id, index) => {
+    const station = visible.get(id);
+    if (!station) return;
+    const unit = u * station.scale,
+      cookWidth = blocked.cookWidth * unit,
+      cookHeight = blocked.cookHeight * unit,
+      width = ticketWidth + gap + cookWidth,
+      timerWidth = blocked.timerWidth * unit,
+      place = (
+        kind: BlockedPlacement["kind"],
+        cook: { x: number; y: number },
+        ticket: Rect,
+      ) => ({
+        id,
+        kind,
+        queueOrdinal: index + 1,
+        queueTotal: blockedIds.length,
+        station,
+        bell,
+        cook,
+        cookBounds: {
+          x: cook.x - cookWidth / 2,
+          y: cook.y - cookHeight,
+          width: cookWidth,
+          height: cookHeight,
+        },
+        ticket,
+        timer: {
+          x: station.x + (station.width - timerWidth) / 2,
+          y: station.y + blocked.timerY * unit,
+          width: timerWidth,
+          height: blocked.timerHeight * unit,
+        },
+      });
+
+    // Only cooks on their way back can already occupy the remaining space.
+    while (cursor + width <= right) {
+      const next = place(
+        "pass",
+        {
+          x: cursor + width - cookWidth / 2,
+          y: layout.pass.y + blocked.cookY * u,
+        },
+        {
+          x: cursor,
+          y: layout.pass.y + blocked.ticketY * u,
+          width: ticketWidth,
+          height: blocked.ticketHeight * u,
+        },
+      );
+      if (
+        !occupiedBounds.some(
+          (other) =>
+            intersects(next.cookBounds, other) ||
+            intersects(next.ticket, other),
+        )
+      ) {
+        placements.set(id, next);
+        // Keep each ticket closer to its cook than to the preceding one.
+        cursor += width + 4 * gap;
         return;
       }
-      overflow = true;
+      cursor += gap;
     }
-    placements.set(id, stationPlacement());
+
+    const ticket = stationTicketGeometry(unit);
+    placements.set(
+      id,
+      place(
+        "station",
+        {
+          x:
+            station.x +
+            Math.min(
+              Math.max(station.width / 2, blocked.stationCookMinX * unit),
+              station.width - cookWidth / 2,
+            ),
+          y: station.y + cookHeight,
+        },
+        { ...ticket, x: station.x + ticket.x, y: station.y + ticket.y },
+      ),
+    );
   });
   return placements;
 }
 
-export function stationTicketGeometry(
-  state: AgentMachine["targetState"],
-  u: number,
-) {
-  return state === "idle"
-    ? null
-    : {
-        x: 6 * u,
-        y: 2.5 * u,
-        width: 7 * u,
-        height: 9 * u,
-        blocked: state === "blocked",
-      };
+export function stationTicketGeometry(u: number): Rect {
+  return { x: 6 * u, y: 2.5 * u, width: 7 * u, height: 9 * u };
 }
 
 export function donePlateGeometry(

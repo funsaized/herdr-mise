@@ -54,13 +54,46 @@ it("closes silent opened sockets, ignores late callbacks, and cancels retries on
   expect(sockets).toHaveLength(2);
   store.destroy();
 });
-it("bounds diagnostic samples without reading the stats panel", () => {
+it("retries a socket constructor failure just like a lost connection", () => {
+  vi.useFakeTimers();
+  const store = new AgentStore();
+  const factory = vi.fn(() => {
+    throw new DOMException("connection unavailable");
+  });
+  const client = new AgentWebSocketClient("ws://test", store, factory);
+  client.start();
+  client.start();
+  expect(store.snapshot().mode).toBe("disconnected");
+  expect(vi.getTimerCount()).toBe(1);
+  vi.advanceTimersByTime(1_000);
+  expect(factory).toHaveBeenCalledTimes(2);
+  client.stop();
+  expect(vi.getTimerCount()).toBe(0);
+});
+it("cancels the retry even if stopped during loss notification", () => {
+  const active = connection();
+  active.store.subscribe(() => active.client.stop());
+  active.sockets[0]!.onerror!();
+  expect(vi.getTimerCount()).toBe(0);
+  vi.advanceTimersByTime(10_000);
+  expect(active.sockets).toHaveLength(1);
+});
+it("does no diagnostic encoding when the stats panel is closed", () => {
   const { client, sockets, store } = connection();
-  for (let i = 0; i < 10000; i++) {
-    sockets[0]!.onmessage!({ data: '{"version":1,"type":"heartbeat"}' });
-    vi.advanceTimersByTime(100);
+  const encode = vi.spyOn(TextEncoder.prototype, "encode");
+  const send = (event: unknown) =>
+    sockets[0]!.onmessage!({ data: JSON.stringify(event) });
+  try {
+    send(fixture);
+    for (let i = 0; i < 10_000; i++) {
+      send(heartbeat);
+      vi.advanceTimersByTime(100);
+    }
+    expect(encode.mock.calls.length).toBe(0);
+    expect(vi.getTimerCount()).toBe(1);
+  } finally {
+    encode.mockRestore();
   }
-  expect(client.diagnostics().retainedByteBuckets).toBeLessThanOrEqual(10);
   client.stop();
   store.destroy();
 });
@@ -75,7 +108,7 @@ it("reconnects rejected state, reports repeated failure, and recovers on snapsho
   oldMessage({ data: JSON.stringify(rejectedUpdate) });
   oldMessage({ data: JSON.stringify(heartbeat) });
   oldMessage({ data: JSON.stringify(deltaFixture) });
-  expect(store.snapshot().agents.get("agent-01")?.targetState).toBe("working");
+  expect(store.snapshot().agents.get("agent-01")?.state).toBe("working");
   expect(store.snapshot()).toMatchObject({
     mode: "disconnected",
     disconnectReason: null,
@@ -112,6 +145,52 @@ it("bounds the snapshot wait despite heartbeats and deltas", () => {
   vi.advanceTimersByTime(100);
   expect(sockets[0]!.close).toHaveBeenCalledTimes(1);
   expect(store.snapshot().agents.size).toBe(0);
+  expect(store.lastUpdateAt).toBeNull();
+  client.stop();
+  store.destroy();
+});
+it("never presents a source failure as fresh live work, even on reconnect", () => {
+  const { client, sockets, store } = connection();
+  const send = (event: unknown) =>
+    sockets.at(-1)!.onmessage!({ data: JSON.stringify(event) });
+  send(fixture);
+  const lastUpdateAt = store.lastUpdateAt;
+  vi.advanceTimersByTime(1_000);
+  const failure = { ...fixture, sourceStatus: "timeout", agents: [] };
+  send(failure);
+  expect(store.snapshot()).toMatchObject({
+    mode: "disconnected",
+    sourceStatus: "timeout",
+  });
+  expect(store.lastUpdateAt).toBe(lastUpdateAt);
+  expect(store.snapshot().agents.size).toBe(2);
+  vi.advanceTimersByTime(1_000);
+  send(failure);
+  send(deltaFixture);
+  expect(
+    store
+      .snapshot()
+      .agents.get("agent-01")
+      ?.history.map((p) => p.state),
+  ).toEqual(["working", "gap"]);
+  expect(store.snapshot().disconnectReason).toBe("sourceUnavailable");
+  vi.advanceTimersByTime(1_000);
+  send(fixture);
+  expect(store.snapshot().mode).toBe("live");
+  client.stop();
+  store.destroy();
+});
+it("requires a full snapshot to switch from demo to live", () => {
+  const { client, sockets, store } = connection();
+  const send = (event: unknown) =>
+    sockets[0]!.onmessage!({ data: JSON.stringify(event) });
+  send({ ...fixture, mode: "demo" });
+  send(deltaFixture);
+  expect(store.snapshot()).toMatchObject({
+    mode: "disconnected",
+    feedMode: "demo",
+  });
+  expect(store.snapshot().agents.get("agent-01")?.state).toBe("working");
   client.stop();
   store.destroy();
 });
@@ -129,10 +208,10 @@ it("uses the last valid heartbeat as the reconnect gap boundary", () => {
       ],
     };
   sockets[0]!.onmessage!({ data: JSON.stringify(blocked) });
-  const lastUpdateAt = store.snapshot().lastUpdateAt;
+  const lastUpdateAt = store.lastUpdateAt;
   vi.advanceTimersByTime(2_000);
   sockets[0]!.onmessage!({ data: JSON.stringify(heartbeat) });
-  expect(store.snapshot().lastUpdateAt).toBe(lastUpdateAt);
+  expect(store.lastUpdateAt).toBe(lastUpdateAt);
   vi.advanceTimersByTime(2_900);
   expect(
     store.snapshot().agents.get(fixture.agents[0]!.id)?.history.at(-1),
@@ -183,7 +262,12 @@ it("resets demo history on live recovery but retains same-mode live history", ()
   const { client, sockets, store } = connection();
   const send = (event: unknown) =>
     sockets[0]!.onmessage!({ data: JSON.stringify(event) });
-  send({ ...fixture, mode: "demo" });
+  send({
+    ...fixture,
+    mode: "demo",
+    workspaces: [{ id: "sample", label: "Sample" }],
+  });
+  store.selectWorkspace("sample");
   send({
     ...upsert({ ...fixture.agents[0], state: "blocked" } as AgentRecord),
     mode: "demo",
@@ -192,11 +276,17 @@ it("resets demo history on live recovery but retains same-mode live history", ()
     ...upsert({ ...fixture.agents[1], state: "ended" } as AgentRecord),
     mode: "demo",
   });
-  store.select("agent-02");
-  expect(store.snapshot().board.map(({ id }) => id)).toEqual(["agent-02"]);
+  store.select(store.snapshot().board[0]!.id);
+  expect(store.snapshot().board.map(({ sourceId }) => sourceId)).toEqual([
+    "agent-02",
+  ]);
   expect(store.snapshot().agents.get("agent-01")!.history).toHaveLength(2);
 
   send(fixture);
+  expect(store.snapshot()).toMatchObject({
+    scope: null,
+    visibleAgents: { size: 2 },
+  });
   expect([...store.snapshot().agents.keys()]).toEqual(["agent-01", "agent-02"]);
   expect(store.snapshot().agents.get("agent-01")!.history).toHaveLength(1);
   expect(store.snapshot().board).toEqual([]);
@@ -204,7 +294,9 @@ it("resets demo history on live recovery but retains same-mode live history", ()
 
   send(upsert({ ...fixture.agents[1], state: "ended" } as AgentRecord));
   send(fixture);
-  expect(store.snapshot().board.map(({ id }) => id)).toEqual(["agent-02"]);
+  expect(store.snapshot().board.map(({ sourceId }) => sourceId)).toEqual([
+    "agent-02",
+  ]);
   expect(store.snapshot().agents.get("agent-01")!.history).toHaveLength(1);
   client.stop();
   store.destroy();
@@ -275,23 +367,25 @@ it("notifies all subscribers on expiry and preserves dismissal until state reent
   store.apply({ ...fixture, agents: [agent] } as AgentStateEvent);
   store.select(agent.id);
   const changed = vi.fn(),
-    coarse = vi.fn();
+    before = store.snapshot();
   store.subscribe(changed);
-  store.subscribeCoarse(coarse);
   vi.advanceTimersByTime(10);
   expect(changed).toHaveBeenCalledTimes(1);
-  expect(coarse).toHaveBeenCalledTimes(1);
-  expect(store.coarse()).toMatchObject({
-    sourceCount: 1,
-    visibleCount: 0,
-    clearedCount: 1,
+  expect(store.snapshot()).not.toBe(before);
+  expect(store.snapshot()).toMatchObject({
+    count: 1,
+    visibleAgents: { size: 0 },
+    hiddenDone: 1,
     mode: "live",
     selectedId: null,
   });
   store.apply(upsert(agent));
-  expect(store.coarse().visibleCount).toBe(0);
+  expect(store.snapshot().visibleAgents.size).toBe(0);
   store.apply(upsert({ ...agent, state: "working" }));
-  expect(store.coarse()).toMatchObject({ visibleCount: 1, clearedCount: 0 });
+  expect(store.snapshot()).toMatchObject({
+    visibleAgents: { size: 1 },
+    hiddenDone: 0,
+  });
   store.destroy();
 });
 it("keeps a fixture-backed done cook visible until its newest reconnect generation expires", () => {
@@ -321,26 +415,32 @@ it("keeps a fixture-backed done cook visible until its newest reconnect generati
 
   const first = decodedSnapshot("2026-07-31T16:01:00Z");
   store.apply(first);
-  expect(store.snapshot().agents.get("agent-01")?.clearAt).toBe(300_000);
+  expect(store.snapshot().agents.get("agent-01")?.clearing).toMatchObject({
+    since: 0,
+  });
   vi.advanceTimersByTime(240_000);
   store.setDisconnected();
   store.apply(decodedSnapshot("2026-07-31T16:00:00Z"));
   expect(store.snapshot().agents.get("agent-01")).toMatchObject({
     stateEnteredAt: "2026-07-31T16:00:00Z",
-    clearAt: 300_000,
+    clearing: { since: 0 },
   });
   store.apply(decodedSnapshot("2026-07-31T16:01:00Z"));
-  expect(store.snapshot().agents.get("agent-01")?.clearAt).toBe(300_000);
+  expect(store.snapshot().agents.get("agent-01")?.clearing).toMatchObject({
+    since: 0,
+  });
   store.apply(decodedSnapshot("2026-07-31T16:02:00Z"));
-  expect(store.snapshot().agents.get("agent-01")?.clearAt).toBe(540_000);
+  expect(store.snapshot().agents.get("agent-01")?.clearing).toMatchObject({
+    since: 240_000,
+  });
 
   vi.advanceTimersByTime(60_000);
   expect(store.snapshot().agents.has("agent-01")).toBe(true);
-  expect(events).not.toContain("clear");
+  expect(events).not.toContain("cleared");
   expect(visibility).not.toContain(false);
   vi.advanceTimersByTime(240_000);
-  expect(events.filter((event) => event === "busser")).toHaveLength(1);
-  expect(events.filter((event) => event === "clear")).toHaveLength(1);
+  expect(events.filter((event) => event === "cleared")).toHaveLength(1);
+
   expect(visibility.filter((visible) => !visible)).toHaveLength(1);
   store.destroy();
 });
@@ -387,11 +487,11 @@ it("updates authoritative data without resurrecting an expired done generation",
   store.apply(decodedSnapshot("2026-07-31T16:02:00Z"));
   expect(store.snapshot().agents.get("agent-01")).toMatchObject({
     stateEnteredAt: "2026-07-31T16:02:00Z",
-    clearAt: 600_000,
+    clearing: { since: 300_000 },
   });
   vi.advanceTimersByTime(300_000);
-  expect(events.filter((event) => event === "busser")).toHaveLength(2);
-  expect(events.filter((event) => event === "clear")).toHaveLength(2);
+  expect(events.filter((event) => event === "cleared")).toHaveLength(2);
+
   store.destroy();
 });
 it("retains only recent history under sustained state churn", () => {

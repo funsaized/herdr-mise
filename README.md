@@ -1,52 +1,56 @@
 # herdr-mise
 
-Your AI coding agents as pixel-art line cooks in one restaurant kitchen. Agent
-state, the ticket rail, the pass, the 86 board, and the kitchen lights are a
-glanceable, read-only skin over local Herdr state. It is a window, not an
-office.
+See which [Herdr](https://github.com/herdrdev/herdr) agent needs you, then go
+straight to its pane. Each cook is a local coding agent. A cook at the pass is
+blocked. Mise shows the pane and how long the cook has been waiting.
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/herdr-mise-hero-poster.png">
   <img alt="herdr-mise in 30 seconds: a demo kitchen of AI coding agents working, idling, and getting blocked; a cook ringing the bell; station details with the exact pane; workspace scope; the freezer of ended sessions; the observed-time recap; the terminal UI; and installation" src="docs/assets/herdr-mise-hero.gif">
 </picture>
 
-[Try the playground](https://herdr-mise.s11a.com/) ·
-[75-second walkthrough](docs/assets/herdr-mise-product-demo.mp4) ·
-[feature loops](docs/product-demo.md)
-
-> IT's RAW!
->
-> — _Gordon Ramsey_
+[Try the sample kitchen](https://herdr-mise.s11a.com/) ·
+[Watch the walkthrough](docs/assets/herdr-mise-product-demo.mp4) ·
+[Jump to installation](#quick-start)
 
 ## Quick start
 
-Install Herdr, install this community plugin, and open its pane:
+Already using Herdr? Run these commands in a Herdr workspace.
 
 ```sh
-brew install herdr
 herdr plugin install funsaized/herdr-mise
 herdr plugin action invoke open --plugin mise.kitchen
 ```
 
-To run without the plugin, install the standalone binary
-([v0.7.0](https://github.com/funsaized/herdr-mise/releases/tag/v0.7.0))
-and start the terminal kitchen:
+New to Herdr? [Install Herdr](https://github.com/herdrdev/herdr#install)
+(`brew install herdr` on Homebrew), then start it with `herdr`.
 
-```sh
-curl -fsSL https://raw.githubusercontent.com/funsaized/herdr-mise/main/install.sh | sh
-herdr-mise --tui
-```
-
-Or with Homebrew/Linuxbrew (installs `herdr`, but registers no plugin):
+For a standalone install, use Homebrew or the
+[installer](docs/operations.md#standalone-installer) for
+[v0.7.0](https://github.com/funsaized/herdr-mise/releases/tag/v0.7.0).
 
 ```sh
 brew install funsaized/tap/herdr-mise
+herdr-mise --tui
 ```
+
+## Browser UI
+
+The plugin and `herdr-mise --tui` also serve <http://127.0.0.1:8686>.
+If the terminal reports a busy web port, [choose a free port](docs/operations.md#first-live-connection).
+Run `herdr-mise` for the browser alone.
+
+1. Click the blocked count or press `B` to find the next waiting cook.
+2. Press `Enter` or click a cook to inspect the workspace and copy its pane ID.
+3. Switch to Herdr to see the request and respond there.
+
+**Freezer** keeps ended sessions. **Recap** shows time observed by this view.
+Blocked time alone cannot tell you why an agent waited.
 
 ## Terminal UI
 
-`herdr-mise --tui` runs the same kitchen in an integrated terminal view. These
-chefs are lower level, so they are relegated to primitive kitchen tools:
+Press `b` for the next blocked cook, `w` to cycle workspaces, `a` for all,
+and `?` for the keys. Small terminals switch to a table.
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/herdr-mise-tui-demo-poster.png">
@@ -55,45 +59,26 @@ chefs are lower level, so they are relegated to primitive kitchen tools:
 
 [MP4](docs/assets/herdr-mise-tui-demo.mp4) ·
 [WebM](docs/assets/herdr-mise-tui-demo.webm) ·
-[captions](docs/assets/herdr-mise-tui-demo.vtt)
-
-| Live kitchen                                                                                           | Blocked at the pass                                                                                                                                         | Compact fallback                                                                                                                     |
-| ------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| ![A live Herdr-connected service arranged as agent station tiles](docs/assets/herdr-mise-tui-live.png) | ![The truthful demo kitchen escalating Claude with a red double-line station, pass banner, and neutral outer frame](docs/assets/herdr-mise-tui-blocked.png) | ![The truthful demo service using the Kitchen status table below the 80 by 24 scene minimum](docs/assets/herdr-mise-tui-compact.png) |
-
-## Browser UI
-
-`herdr-mise` serves the browser kitchen on <http://127.0.0.1:8686>. In the
-[playground](https://herdr-mise.s11a.com/), pick a scene and roster, then share
-the URL ([local use](docs/operations.md#visual-playground)). Demo recordings, the
-playground, and static fallbacks are labeled `DEMO SERVICE`.
-
-| Mixed lunch service                                                                                                            | Mixed dinner service                                                                                                                      | Settings                                                                                  |
-| ------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
-| ![Codex, Claude, Hermes, OpenClaw, Gemini, and Aider sharing several kitchen states](docs/assets/working-service-1280x720.png) | ![The same multi-agent brigade under dinner lighting, including blocked and plated work](docs/assets/blocked-dinner-service-1280x720.png) | ![Read-only display settings beside the mixed service](docs/assets/settings-1280x720.png) |
+[captions](docs/assets/herdr-mise-tui-demo.vtt) ·
+[Compare the two views](docs/tui-scene-parity.md)
 
 ## Connecting to Herdr
 
-### First live connection
+| What you see       | What to do                                                                                                                       |
+| ------------------ | -------------------------------------------------------------------------------------------------------------------------------- |
+| Live               | These are your agents. Check the workspace filter if a cook is missing.                                                          |
+| Waiting for agents | Herdr is connected. Start an agent in Herdr.                                                                                     |
+| Demo service       | These are examples. On your machine, open **Help** or run `herdr-mise --diagnostic`. The online playground always uses examples. |
+| Disconnected       | Treat the last view as stale. Mise retries automatically.                                                                        |
 
-Start Herdr (`herdr`), then open Mise through the plugin, `herdr-mise` for the
-browser, or `herdr-mise --tui` for the terminal.
-
-If you see demo instead of live state, run `herdr-mise --diagnostic`.
-
-- **Live:** connected to Herdr, with no `DEMO SERVICE` placard.
-- **Demo:** `DEMO SERVICE` identifies mock data and explains why the source is
-  unavailable.
-- **Connected but empty:** `Waiting for agents — start one in herdr` means the
-  source is live, but has no agents. Start an agent in Herdr, not another Mise.
-
-Troubleshooting: [Herdr socket unavailable](docs/operations.md#herdr-socket-unavailable),
-[Herdr protocol not supported](docs/operations.md#herdr-protocol-not-supported).
+[First live connection](docs/operations.md#first-live-connection) ·
+[Socket troubleshooting](docs/operations.md#herdr-socket-unavailable) ·
+[Unsupported protocol](docs/operations.md#herdr-protocol-not-supported)
 
 ### Herdr compatibility
 
-These Herdr versions and protocols are verified. Other versions using the same
-protocols may work but have not been verified.
+Mise checks Herdr’s snapshot protocol. These are the
+[tested releases and fixtures](compatibility/herdr.json).
 
 <!-- herdr-compatibility:start -->
 
@@ -107,107 +92,21 @@ protocols may work but have not been verified.
 
 <!-- herdr-compatibility:end -->
 
-[compatibility/herdr.json](compatibility/herdr.json) records the upstream
-commits and sanitized fixtures. Check them with
-`npm run check:herdr-compatibility`.
-
-### Relationship
-
-herdr-mise is an **independent community project**, unaffiliated with the
-Herdr team.
-
-## What it is
-
-- A single static binary serving a TypeScript browser client on
-  `http://127.0.0.1:8686` and, with `--tui`, a native terminal kitchen.
-- A read-only projection of local Herdr state. It does not approve, prompt,
-  kill, or inspect agent output.
-- A single-machine tool, not a remote dashboard, notification inbox, session
-  log, or multi-host aggregator.
-
-Blocked work stays visible, and resource use stays bounded during all-day use.
-See [Browser and TUI scene parity](docs/tui-scene-parity.md).
-
-## Runtime modes
-
-- **Demo:** deterministic cooks remain visibly labeled while the server retries
-  a missing, timed-out, unsupported, or incompatible Herdr source.
-- **Live:** a compatible Herdr snapshot replaces the demo roster without a
-  restart.
-- **Disconnected:** a lost browser connection shows
-  `GAS LEAK — SERVICE SUSPENDED` while reconnecting. Rejected updates also
-  trigger reconnection; repeated rejection is labeled as an incompatible
-  browser-to-Mise feed.
-- **Empty:** a live source with no agents shows `Waiting for agents — start one
-  in herdr.`
-
-## Local development
-
-Install dependencies once:
-
-```sh
-npm ci
-npm ci --prefix client
-```
-
-Use the client-only playground for visual work:
-
-```sh
-npm run dev:visual
-# open http://localhost:8686
-```
-
-Build the embedded client and release binary for integration work:
-
-```sh
-npm run bundle
-HERDR_SOCKET_PATH=/tmp/no-herdr.sock ./target/release/herdr-mise
-# or run the terminal kitchen:
-./target/release/herdr-mise --tui
-```
-
-See [Client development](docs/operations.md#client-development) for playground
-presets, isolation guarantees, and plain Vite limitations.
-
-### Contributor plugin development
-
-To exercise the published-binary plugin manifest from a checkout, link it:
-
-```sh
-herdr plugin link .
-herdr plugin action invoke open --plugin mise.kitchen
-```
-
-The browser service continues alongside the TUI when its loopback port is free
-(`8686` by default, or `HERDR_MISE_PORT`).
-
 ## Security and limitations
 
-- The server binds only to `127.0.0.1`, on `8686` by default;
-  `HERDR_MISE_PORT` changes only that loopback port. Browser WebSocket origins
-  must match the effective port or be explicitly added for a personal reverse
-  proxy, which owns its transport and access control.
-- The binary sends no telemetry or outbound network requests. Live mode reads
-  only the local Herdr Unix socket.
-- Release archives and the installer support macOS arm64, macOS x86_64, and
-  Linux x86_64 glibc: `aarch64-apple-darwin`, `x86_64-apple-darwin`, and
-  `x86_64-unknown-linux-gnu`. Linux uses the Ubuntu 24.04 / glibc 2.39 baseline;
-  older glibc, musl, Windows, and Linux ARM are not claimed supported.
-  There is no background service or auto-update.
-- Browser settings are local site data. Reduced motion is honored.
+Mise is an independent, read-only community plugin. It reads local Herdr
+metadata over a Unix socket. It cannot read agent output, approve requests,
+send prompts or stop sessions. There is no telemetry.
 
-See [Security policy](SECURITY.md) and [Operations](docs/operations.md) for
-details and troubleshooting.
+The server listens on `127.0.0.1`. `HERDR_MISE_PORT` changes the port.
+The WebSocket checks browser origins. Read the
+[proxy guidance](docs/operations.md#remote-viewing-through-a-personal-reverse-proxy)
+before sharing access.
 
-## Documentation
+Release archives cover macOS (`aarch64-apple-darwin`, `x86_64-apple-darwin`)
+and Linux (`x86_64-unknown-linux-gnu`, Ubuntu 24.04 with glibc 2.39).
+Older glibc, musl, Windows, and Linux ARM are not claimed supported.
 
-- [GitHub issues](https://github.com/funsaized/herdr-mise/issues) — accepted
-  work, ownership, and current status.
-- [Architecture](docs/architecture.md) — components, data flow, and trust
-  boundaries.
-- [Operations](docs/operations.md) — run, develop, diagnose, and troubleshoot.
-- [Release operations](docs/releasing.md) — signing, publication, and recovery.
-- [Product demo media](docs/product-demo.md) — how the README, playground, and
-  terminal recordings are captured, re-recorded, and validated.
-- [Contributing](CONTRIBUTING.md) — setup, verification, and review rules.
-- [Security policy](SECURITY.md) — supported versions and private reporting.
+[Operations](docs/operations.md) · [Architecture](docs/architecture.md) ·
+[Contributing](CONTRIBUTING.md) · [Releases](docs/releasing.md) ·
+[Media](docs/product-demo.md) · [Security](SECURITY.md)

@@ -42,23 +42,9 @@ export function createRuntimeStore(
   }
   return new AgentStore(undefined, {}, storage);
 }
-export function createHintPersistence(
-  mode: string,
-  storage: Pick<Storage, "getItem" | "setItem"> | null,
-) {
-  if (isVisualMode(mode)) return { isVisible: () => true, dismiss: () => {} };
-  return {
-    isVisible: () => storage?.getItem("mise-bell-hint") !== "dismissed",
-    dismiss: () => storage?.setItem("mise-bell-hint", "dismissed"),
-  };
-}
 export const clientStore = createRuntimeStore(
   import.meta.env.MODE,
   typeof location === "undefined" ? "" : location.search,
-  browserStorage(),
-);
-export const hintPersistence = createHintPersistence(
-  import.meta.env.MODE,
   browserStorage(),
 );
 export const reducedMotionPreference =

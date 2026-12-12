@@ -150,8 +150,6 @@ export async function openVisual(page, baseUrl, query) {
   await page.goto(`${baseUrl}/?${query}`, { waitUntil: "networkidle" });
   await page.locator("canvas").waitFor({ state: "visible" });
   await page.evaluate(() => document.fonts.ready);
-  const dismiss = page.getByRole("button", { name: "Got it" });
-  if (await dismiss.isVisible()) await dismiss.click();
   await page.waitForTimeout(450);
 }
 

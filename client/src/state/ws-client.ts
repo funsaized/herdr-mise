@@ -1,5 +1,11 @@
 import { decodeFeedEvent } from "./feed-decoder";
-import type { AgentStore, Scheduler } from "./store";
+import type { AppMode as FeedMode } from "../../../protocol/generated/agent-state-event";
+import {
+  nativeScheduler,
+  type AgentStore,
+  type ClientDisconnectReason,
+  type SourceFailure,
+} from "./store";
 
 export interface SocketLike {
   readyState: number;
@@ -9,129 +15,110 @@ export interface SocketLike {
   onerror: (() => void) | null;
   close(): void;
 }
-export type SocketFactory = (url: string) => SocketLike;
-const browserFactory: SocketFactory = (url) =>
-  new WebSocket(url) as unknown as SocketLike;
-const browserScheduler: Scheduler = {
-  now: () => Date.now(),
-  setTimeout: (fn, ms) => globalThis.setTimeout(fn, ms),
-  clearTimeout: (id) => globalThis.clearTimeout(id as number),
-};
+type SocketFactory = (url: string) => SocketLike | WebSocket;
 
 export class AgentWebSocketClient {
-  private socket: SocketLike | null = null;
-  private reconnectTimer: unknown = null;
-  private staleTimer: unknown = null;
-  private stopped = true;
+  private socket: Pick<SocketLike, "close"> | null = null;
+  // The socket has either a deadline or a pending retry, never both.
+  private timer: unknown = null;
   private generation = 0;
-  private bytes: { at: number; count: number }[] = [];
   private invalidMessages = 0;
   private recoveringRejectedState = false;
   private lastValidFrameAt: number | null = null;
+  private countBytes?: (raw: string) => void;
   constructor(
     private url: string,
     private store: AgentStore,
-    private factory: SocketFactory = browserFactory,
-    private scheduler: Scheduler = browserScheduler,
+    private factory: SocketFactory = (url) => new WebSocket(url),
+    private scheduler = nativeScheduler,
   ) {}
+  measureBytes(report: (count: number) => void) {
+    const encoder = new TextEncoder();
+    this.countBytes = (raw) => report(encoder.encode(raw).byteLength);
+    return () => {
+      this.countBytes = undefined;
+    };
+  }
   start() {
-    if (!this.stopped) return;
-    this.stopped = false;
-    this.connect();
+    if (this.timer === null) this.connect();
   }
   stop() {
-    this.stopped = true;
-    this.generation++;
-    this.clearTimers();
-    this.socket?.close();
-    this.socket = null;
-    this.bytes = [];
+    this.disconnect();
     this.recoveringRejectedState = false;
   }
+  private disconnect() {
+    this.generation++;
+    this.scheduler.clearTimeout(this.timer);
+    this.timer = null;
+    this.socket?.close();
+    this.socket = null;
+  }
   private connect() {
-    // Snapshot eligibility is per connection and resets on every reconnect.
-    if (this.stopped) return;
-    const generation = ++this.generation;
-    const socket = this.factory(this.url);
-    let hasSnapshot = false;
-    this.socket = socket;
-    const lose = (incompatible = false) => {
-      if (generation !== this.generation || this.stopped) return;
-      this.generation++;
-      this.socket = null;
-      socket.close();
-      this.scheduler.clearTimeout(this.staleTimer);
-      this.staleTimer = null;
+    const generation = this.generation;
+    // Only a snapshot on this connection unlocks deltas and heartbeats.
+    let mode: FeedMode | undefined;
+    const lose = (
+      reason: ClientDisconnectReason = null,
+      failure?: SourceFailure,
+    ) => {
+      if (generation !== this.generation) return;
+      this.disconnect();
+      this.timer = this.scheduler.setTimeout(() => this.connect(), 1_000);
       this.store.setDisconnected(
         this.lastValidFrameAt ?? this.scheduler.now(),
-        incompatible ? "incompatibleFeed" : null,
+        reason,
+        failure,
       );
-      if (this.reconnectTimer === null)
-        this.reconnectTimer = this.scheduler.setTimeout(() => {
-          this.reconnectTimer = null;
-          this.connect();
-        }, 1_000);
     };
-    socket.onopen = () => {
+    const watch = () => {
       if (generation !== this.generation) return;
-      this.armStale(lose);
+      this.scheduler.clearTimeout(this.timer);
+      this.timer = this.scheduler.setTimeout(lose, 2_900);
     };
-    socket.onmessage = (message) => {
-      if (generation !== this.generation) return;
-      try {
-        const raw = String(message.data);
-        const at = Math.floor(this.scheduler.now() / 100) * 100;
-        this.bytes = this.bytes.filter((sample) => at - sample.at < 1_000);
-        const count = new TextEncoder().encode(raw).byteLength;
-        const bucket = this.bytes.at(-1);
-        if (bucket?.at === at) bucket.count += count;
-        else this.bytes.push({ at, count });
-        const outcome = decodeFeedEvent(raw);
-        if (outcome.kind === "rejected") {
-          this.invalidMessages = Math.min(
-            this.invalidMessages + 1,
-            Number.MAX_SAFE_INTEGER,
-          );
-          const incompatible = this.recoveringRejectedState;
-          this.recoveringRejectedState = true;
-          lose(incompatible);
+    let socket;
+    try {
+      socket = this.socket = this.factory(this.url);
+    } catch {
+      lose();
+      return;
+    }
+    socket.onopen = watch;
+    socket.onmessage = ({ data }: { data: unknown }) => {
+      if (generation !== this.generation || typeof data !== "string") return;
+      this.countBytes?.(data);
+      const outcome = decodeFeedEvent(data);
+      if (outcome.kind === "noise") return;
+      if (
+        outcome.kind === "rejected" ||
+        (outcome.event.type === "delta" && mode && mode !== outcome.event.mode)
+      ) {
+        this.invalidMessages = Math.min(
+          this.invalidMessages + 1,
+          Number.MAX_SAFE_INTEGER,
+        );
+        const incompatible = this.recoveringRejectedState;
+        this.recoveringRejectedState = true;
+        lose(incompatible ? "incompatibleFeed" : null);
+        return;
+      }
+      const parsed = outcome.event;
+      if (parsed.type === "snapshot") {
+        this.recoveringRejectedState = false;
+        if (parsed.mode === "live" && parsed.sourceStatus !== "connected") {
+          lose(null, parsed);
           return;
         }
-        if (outcome.kind === "noise") return;
-        const parsed = outcome.event;
-        this.lastValidFrameAt = this.scheduler.now();
-        if (parsed.type === "snapshot") {
-          this.store.apply(parsed);
-          hasSnapshot = true;
-          this.recoveringRejectedState = false;
-        } else if (parsed.type === "delta" && hasSnapshot)
-          this.store.apply(parsed);
-        if (hasSnapshot) this.armStale(lose);
-      } catch {
-        /* malformed feed messages are isolated */
+        mode = parsed.mode;
       }
+      if (!mode) return;
+      this.lastValidFrameAt = this.scheduler.now();
+      this.store.apply(parsed);
+      watch();
     };
-    socket.onerror = socket.onclose = lose;
-    this.armStale(lose);
+    socket.onerror = socket.onclose = () => lose();
+    watch();
   }
   diagnostics() {
-    return {
-      invalidMessages: this.invalidMessages,
-      retainedByteBuckets: this.bytes.length,
-    };
-  }
-  bytesPerSecond(now = this.scheduler.now()) {
-    this.bytes = this.bytes.filter((sample) => now - sample.at <= 1_000);
-    return this.bytes.reduce((sum, sample) => sum + sample.count, 0);
-  }
-  private armStale(onStale: () => void) {
-    this.scheduler.clearTimeout(this.staleTimer);
-    this.staleTimer = this.scheduler.setTimeout(onStale, 2_900);
-  }
-  private clearTimers() {
-    this.scheduler.clearTimeout(this.reconnectTimer);
-    this.scheduler.clearTimeout(this.staleTimer);
-    this.reconnectTimer = null;
-    this.staleTimer = null;
+    return { invalidMessages: this.invalidMessages };
   }
 }

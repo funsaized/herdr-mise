@@ -12,16 +12,10 @@ export class TransitionEngine {
       from,
       to,
       startedAt: now,
-      durationMs: Math.min(
-        800,
-        to === "blocked" || from === "blocked" ? 640 : 520,
-      ),
+      durationMs: to === "blocked" || from === "blocked" ? 640 : 520,
     };
     this.transitions.set(id, transition);
     return transition;
-  }
-  target(id: string, from: AgentState, to: AgentState, now: number) {
-    return this.begin(id, from, to, now);
   }
   sample(id: string, now: number) {
     const item = this.transitions.get(id);

@@ -1,5 +1,5 @@
 import type { Rect } from "./layout";
-import type { AgentMachine } from "../state/store";
+import type { ObservedAgent } from "../state/store";
 import { tokens } from "../theme/tokens";
 
 export const BUSSER_SWEEP_MS = 700;
@@ -25,33 +25,9 @@ export function busserSweepSample(
     alpha = progress < 0.82 ? 1 : (1 - progress) / 0.18;
   return { progress, x, y, alpha };
 }
-export function shouldDisposeRetainedStation(
-  liveAgentIds: ReadonlySet<string>,
-  id: string,
-) {
-  return !liveAgentIds.has(id);
-}
-export function shouldReconcileBusserClear(
-  activeSweepIds: ReadonlySet<string>,
-  id: string,
-) {
-  return activeSweepIds.has(id);
-}
-export function sceneMotionPolicy(reduced: boolean) {
-  const enabled = !reduced;
-  return {
-    idle: enabled,
-    steam: enabled,
-    cook: enabled,
-    escalation: enabled,
-    travel: enabled,
-    busser: enabled,
-    transitions: enabled,
-  };
-}
 export function sceneContinuousMotion(
   reduced: boolean,
-  agents: Iterable<Pick<AgentMachine, "targetState">>,
+  agents: readonly Pick<ObservedAgent, "state">[],
   active: {
     transitions?: number;
     particles?: number;
@@ -61,7 +37,7 @@ export function sceneContinuousMotion(
 ) {
   return (
     !reduced &&
-    ([...agents].some((agent) => agent.targetState === "working") ||
+    (agents.some((agent) => agent.state === "working") ||
       !!active.transitions ||
       !!active.particles ||
       !!active.busserSweeps ||
@@ -70,39 +46,13 @@ export function sceneContinuousMotion(
 }
 export function sceneDiscreteWakeDelay(
   reduced: boolean,
-  agents: Iterable<Pick<AgentMachine, "targetState">>,
+  blocked: boolean,
   animatedIdle: boolean,
 ) {
-  const states = [...agents];
-  if (states.some((agent) => agent.targetState === "blocked"))
+  if (blocked)
     return reduced
       ? tokens.scene.cook.blocked.reducedMotionFrameMs
       : tokens.scene.cook.blocked.frameMs[1];
   if (!reduced && animatedIdle) return tokens.scene.cook.idleFrameMs;
   return null;
-}
-export class BusserSweepTimeline {
-  private sweeps = new Map<string, { rect: Rect; startedAt: number }>();
-  start(id: string, rect: Rect, now: number) {
-    this.sweeps.set(id, { rect: { ...rect }, startedAt: now });
-  }
-  sample(id: string, now: number) {
-    const sweep = this.sweeps.get(id);
-    if (!sweep) return null;
-    const sample = busserSweepSample(sweep.rect, sweep.startedAt, now);
-    if (!sample) this.sweeps.delete(id);
-    return sample;
-  }
-  ids() {
-    return [...this.sweeps.keys()];
-  }
-  has(id: string) {
-    return this.sweeps.has(id);
-  }
-  clear() {
-    this.sweeps.clear();
-  }
-  get size() {
-    return this.sweeps.size;
-  }
 }

@@ -30,7 +30,7 @@ for (const file of files(source)) {
 const kitchen = readFileSync(join(source, "scene", "kitchen-scene.ts"), "utf8");
 for (const required of [
   /from\s+"pixi\.js"/,
-  /new\s+Application\s*\(/,
+  /new\s+Application(?:<WebGLRenderer>)?\s*\(/,
   /new\s+Container\s*\(/,
   /new\s+Graphics\s*\(/,
   /new\s+Text\s*\(/,

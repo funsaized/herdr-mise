@@ -1,5 +1,6 @@
 import {
   Application,
+  type WebGLRenderer,
   CanvasTextMetrics,
   CanvasTextPipe,
   CanvasTextSystem,
@@ -8,30 +9,25 @@ import {
   Graphics,
   GraphicsContextSystem,
   GraphicsPipe,
-  Rectangle,
   Text,
   TextureStyle,
   Ticker,
-  UPDATE_PRIORITY,
 } from "pixi.js";
-import type {
-  AgentMachine,
-  AgentStore,
-  BoardEntry,
-  StoreEvent,
-} from "../state/store";
-import { BellController } from "../sound/bell";
 import {
-  getTheme,
-  paletteIndex,
-  resolveTheme,
-  type ResolvedTheme,
-} from "../theme/theme";
+  escalationStage,
+  type ObservedAgent,
+  type AgentStore,
+  type BoardEntry,
+  type SelectionId,
+  type StoreEvent,
+} from "../state/store";
+import { paletteIndex, resolveTheme, type ResolvedTheme } from "../theme/theme";
 import { tokens } from "../theme/tokens";
 import {
   computeFreezerLayout,
   computeLayout,
   reconcileStationSlots,
+  stationNameSize,
   type FreezerLayout,
   type Rect,
   type SceneLayout,
@@ -39,7 +35,6 @@ import {
 import { ParticlePool } from "./particles";
 import { TransitionEngine } from "./transition";
 import {
-  assignedIdlePose,
   drawIdlePose,
   drawPrepPose,
   drawStatePose,
@@ -63,48 +58,40 @@ import {
   doorGeometry,
   passBellGeometry,
   sceneIdentityHash,
-  stationIdentityLabels,
+  stationName,
+  stationStatus,
   stationCollisionIds,
   stationTicketGeometry,
-  stationWorkspaceLabel,
   type BlockedPlacement,
 } from "./geometry";
-import { orderedBlockedAgents } from "../state/semantic-stations";
 
-export {
-  blockedPlacements,
-  compactPixelText,
-  donePlateGeometry,
-  doorGeometry,
-  passBellGeometry,
-  stationIdentityLabels,
-  stationTicketGeometry,
-  stationWorkspaceLabel,
-  workspaceDisplayName,
-} from "./geometry";
+import {
+  busserSweepSample,
+  sceneContinuousMotion,
+  sceneDiscreteWakeDelay,
+} from "./lifecycle";
 
-export interface SceneHit {
-  kind: "station" | "board" | "spirit";
-  id: string;
-  rect: Rect;
-  blockedPlacement?: Pick<
-    BlockedPlacement,
-    "kind" | "queueOrdinal" | "queueTotal"
-  >;
-}
+export type SceneHit = { rect: Rect } & (
+  | { kind: "station"; id: string; blockedPlacement?: BlockedPlacement }
+  | { kind: "board" | "spirit"; id: number; blockedPlacement?: never }
+);
 export interface PageMetadata {
   totalCount: number;
   visibleCount: number;
   capacity: number;
   pageIndex: number;
   pageCount: number;
-  pagerLayout: SceneLayout["pagerLayout"];
 }
 export interface KitchenSceneOptions {
   onHitLayout?: (hits: readonly SceneHit[]) => void;
   onPageLayout?: (page: PageMetadata) => void;
   systemDark?: MediaQueryList;
   reducedMotion?: ReducedMotionPreference;
+}
+type TextBounds = Rect & { text: string };
+function textBounds(label: Text): TextBounds {
+  const { x, y, width, height } = label.getBounds();
+  return { x, y, width, height, text: label.text };
 }
 export interface SceneMetrics {
   renderCount: number;
@@ -118,15 +105,20 @@ export interface SceneMetrics {
     { accent: string; idlePose: IdlePose | null; prepStep: 0 | 1 | null }
   >;
   spiritAccents: Record<string, string>;
-  spiritPoseBounds: Record<string, Pick<Rect, "width" | "height">>;
+  spiritPoseBounds: Record<string, Rect>;
   stationCells: Record<string, Rect>;
-  stationNameBounds: Record<string, Rect & { text: string }>;
-  stationStatusBounds: Record<string, Rect & { text: string }>;
+  stationNameBounds: Record<string, TextBounds>;
+  stationStatusBounds: Record<string, TextBounds>;
   activeFocusBounds: Record<string, Rect>;
   activeFocusCornerSizes: Record<string, number>;
   blockedPlacements: Record<
     string,
-    BlockedPlacement & { timerText: string; exiting: boolean }
+    BlockedPlacement & {
+      timerText: TextBounds;
+      exiting: boolean;
+      ticketText: TextBounds | null;
+      stubText: TextBounds | null;
+    }
   >;
   blockedIndicators: number;
   escalationBlockedAgents: number;
@@ -137,8 +129,9 @@ export interface SceneMetrics {
   visibleSpirits: number;
   board: {
     headers: string[];
-    rows: { id: string; text: string[] }[];
-    strokedIds: string[];
+    frame: Rect | null;
+    rows: { id: number; text: string[]; rect: Rect }[];
+    strokedIds: number[];
   };
   atmosphere: {
     window: number;
@@ -164,12 +157,12 @@ export interface SceneMetrics {
   };
 }
 export const BOARD_HEADERS = ["COOK", "MISE TIME"] as const;
-export function boardPaintStrings(
-  entry: Pick<BoardEntry, "name" | "runtimeMs" | "tickets">,
-) {
+export function boardPaintStrings(entry: Pick<BoardEntry, "name" | "session">) {
   return [
     entry.name.toUpperCase(),
-    entry.runtimeMs === 0 ? "—" : formatElapsed(entry.runtimeMs),
+    entry.session.runtimeMs === 0
+      ? "—"
+      : formatElapsed(entry.session.runtimeMs),
   ] as const;
 }
 interface StationView {
@@ -181,31 +174,16 @@ interface StationView {
   name: Text;
   label: Text;
   timer: Text;
-  hit: Rectangle;
+  ticket: Text;
+  stub: Text;
   staticSignature: string;
   dynamicSignature: string;
-  dataSignature: string;
 }
-import {
-  BusserSweepTimeline,
-  shouldDisposeRetainedStation,
-  shouldReconcileBusserClear,
-  sceneMotionPolicy,
-  sceneContinuousMotion,
-  sceneDiscreteWakeDelay,
-} from "./lifecycle";
-export {
-  BUSSER_SWEEP_MS,
-  BusserSweepTimeline,
-  busserSweepSample,
-  shouldDisposeRetainedStation,
-  shouldReconcileBusserClear,
-  sceneMotionPolicy,
-  sceneContinuousMotion,
-  sceneDiscreteWakeDelay,
-} from "./lifecycle";
+function sameIds(a: readonly string[], b: readonly string[]) {
+  return a.length === b.length && a.every((id, index) => id === b[index]);
+}
 const worldText = (fill: string, fontSize: number) => ({
-  fontFamily: getTheme().palette.typography.worldFamily,
+  fontFamily: tokens.typography.worldFamily,
   fontSize,
   fill,
   align: "center" as const,
@@ -217,63 +195,62 @@ extensions.add(
   CanvasTextSystem,
 );
 
+const MOTION_INTERVAL_MS = 125;
+
 export class KitchenScene {
-  readonly app = new Application();
+  readonly app = new Application<WebGLRenderer>();
   readonly particles = new ParticlePool();
   readonly transitions = new TransitionEngine();
-  readonly bell: BellController;
-  private readonly ticker = new Ticker();
+  private frame: number | null = null;
   private wakeTimer: number | null = null;
-  private dirty = true;
+  private pending: "stations" | "render" = "stations";
   private renderCount = 0;
   private rafCount = 0;
   private readonly renderFrame = () => {
-    if (this.dirty) {
-      this.app.render();
-      this.renderCount++;
-      this.dirty = false;
-    }
-    this.settleDemand();
-  };
-  private readonly updateFrame = (ticker: Ticker) => {
+    this.frame = null;
     this.rafCount++;
-    this.tick(ticker.deltaMS);
+    if (!this.canRun()) return;
+    const now = performance.now();
+    if (this.view === "kitchen") this.updateEffects(now);
+    if (this.pending === "stations") this.drawStations(now);
+    this.drawCalls = 0;
+    Ticker.system.update(now);
+    this.app.render();
+    this.renderCount++;
+    this.waitForMotion();
   };
   private room = new Container();
   private stationLayer = new Container();
-  private particleLayer = new Container();
+  private particleLayer = new Graphics();
   private escalationLayer = new Container();
   private escalationGraphic = new Graphics();
   private escalationSignature = "";
   private escalationBlockedAgents = 0;
   private busserLayer = new Container();
-  private busserSweeps = new BusserSweepTimeline();
-  private busserGraphics = new Map<string, Graphics>();
+  private readonly busserSweeps = new Map<
+    string,
+    { rect: Rect; startedAt: number; graphic: Graphics }
+  >();
   private boardLayer = new Container();
-  private stationNodes = new Map<string, Container>();
   private stationViews = new Map<string, StationView>();
-  private steamNodes: Graphics[] = [];
   private stationRebuilds = 0;
   private stationDisposals = 0;
   private readonly idlePoses = new IdlePoseAssignments();
   private readonly stationVisuals: SceneMetrics["stationVisuals"] = {};
-  private readonly spiritAccents: SceneMetrics["spiritAccents"] = {};
-  private readonly spiritPoseBounds: SceneMetrics["spiritPoseBounds"] = {};
-  private readonly retainedBlocked = new Map<
-    string,
-    BlockedPlacement & { timerText: string }
-  >();
-  private blockedPlacementMetrics: SceneMetrics["blockedPlacements"] = {};
+  private spiritAccents: SceneMetrics["spiritAccents"] = {};
+  private spiritPoseBounds: SceneMetrics["spiritPoseBounds"] = {};
+  private readonly retainedBlocked = new Map<string, BlockedPlacement>();
   private hits: SceneHit[] = [];
   private lastHitSignature = "";
   private lastPageSignature = "";
   private requestedPage = 0;
-  private focusedId: string | null = null;
+  private focusedId: SelectionId | null = null;
   private lastTheme: ResolvedTheme | null = null;
   private lastAtmosphere: boolean | null = null;
-  private boardSelection: string | null = null;
+  private boardSelection: number | null = null;
   private boardMetrics: SceneMetrics["board"] = {
     headers: [],
+    frame: null,
     rows: [],
     strokedIds: [],
   };
@@ -297,8 +274,9 @@ export class KitchenScene {
   private stationSlots: (string | null)[] = [];
   private freezerLayout: FreezerLayout | null = null;
   private view: "kitchen" | "freezer" = "kitchen";
-  private lastLiveIds = "";
-  private lastBoardIds = "";
+  private lastLiveIds: readonly string[] = [];
+  private lastBoard: readonly BoardEntry[] = [];
+  private collisionIds = new Set<string>();
   private unsubscribe: (() => void) | null = null;
   private unsubscribeEvents: (() => void) | null = null;
   private unsubscribeMotion: (() => void) | null = null;
@@ -308,20 +286,11 @@ export class KitchenScene {
   private lastSteam = new Map<string, number>();
   private lastVisualUpdate = 0;
   private destroyed = false;
-  private currentDrawCalls = 0;
-  private lastDrawCalls = 0;
+  drawCalls = 0;
   private reducedMotion: boolean;
   private preferenceChanges = 0;
   private systemDark: MediaQueryList;
   private motionPreference: ReducedMotionPreference;
-  private pointerHandler = (event: PointerEvent) => {
-    const bounds = this.host.getBoundingClientRect();
-    const hit = this.hitTest(
-      event.clientX - bounds.left,
-      event.clientY - bounds.top,
-    );
-    if (hit) this.store.select(hit.id);
-  };
   constructor(
     private store: AgentStore,
     private host: HTMLElement,
@@ -331,20 +300,29 @@ export class KitchenScene {
       options.systemDark ?? matchMedia("(prefers-color-scheme: dark)");
     this.motionPreference = options.reducedMotion ?? reducedMotionPreference;
     this.reducedMotion = this.motionPreference.current();
-    this.bell = new BellController(store);
   }
   async init() {
+    // This page owns one Pixi scene. Run its maintenance on actual draws,
+    // so idle and hidden kitchens need no background animation loop.
+    Ticker.system.autoStart = false;
     TextureStyle.defaultOptions.scaleMode = "nearest";
-    await this.app.init({
-      width: this.host.clientWidth || innerWidth,
-      height: this.host.clientHeight || innerHeight,
-      antialias: false,
-      preference: "webgl",
-      resolution: devicePixelRatio || 1,
-      autoStart: false,
-      gcActive: false,
-      skipExtensionImports: true,
-    });
+    // Pixi caches text measurements. Load the kitchen font before the
+    // first draw so labels and their hit boxes use the same glyphs.
+    await Promise.all([
+      document.fonts
+        .load(`10px ${tokens.typography.worldFamily}`)
+        .catch(() => {}),
+      this.app.init({
+        width: this.host.clientWidth || innerWidth,
+        height: this.host.clientHeight || innerHeight,
+        antialias: false,
+        // Only WebGL has the registered pipes. Otherwise use the agent list.
+        preference: ["webgl"],
+        resolution: devicePixelRatio || 1,
+        autoStart: false,
+        skipExtensionImports: true,
+      }),
+    ]);
     if (this.destroyed) {
       this.app.destroy(true);
       return;
@@ -360,15 +338,20 @@ export class KitchenScene {
     );
     this.escalationLayer.addChild(this.escalationGraphic);
     this.instrumentDrawCalls();
-    this.app.renderer.scheduler.destroy();
-    for (let i = 0; i < this.particles.particles.length; i++) {
-      const dot = new Graphics();
-      this.steamNodes.push(dot);
-      this.particleLayer.addChild(dot);
-    }
-    this.ticker.add(this.updateFrame);
-    this.ticker.add(this.renderFrame, undefined, UPDATE_PRIORITY.LOW);
-    this.unsubscribe = this.store.subscribe(() => this.reconcile());
+    // Pixi 8.23 returns textures to the pool but leaves the old text keys
+    // set to null. Include that table in Pixi's own periodic sweep.
+    const { canvasText, gc } = this.app.renderer;
+    if ("_activeTextures" in canvasText)
+      gc.addCollection(canvasText, "_activeTextures", "hash");
+    this.unsubscribe = this.store.subscribe((change) => {
+      if (change.type === "kitchen") this.reconcile();
+      else if (
+        change.type === "station" &&
+        this.view === "kitchen" &&
+        this.layout?.visibleIds.includes(change.agentId)
+      )
+        this.invalidate();
+    });
     this.unsubscribeEvents = this.store.onEvent((event) =>
       this.onStoreEvent(event),
     );
@@ -377,10 +360,9 @@ export class KitchenScene {
     );
     this.resizeObserver = new ResizeObserver(() => this.redraw());
     this.resizeObserver.observe(this.host);
-    this.host.addEventListener("pointerdown", this.pointerHandler);
     document.addEventListener("visibilitychange", this.visibleHandler);
     this.systemDark.addEventListener("change", this.themeHandler);
-    this.redraw();
+    this.reconcile(true);
   }
   destroy() {
     this.destroyed = true;
@@ -391,43 +373,38 @@ export class KitchenScene {
     this.unsubscribeEvents = null;
     this.unsubscribeMotion = null;
     this.resizeObserver?.disconnect();
-    this.host.removeEventListener("pointerdown", this.pointerHandler);
     document.removeEventListener("visibilitychange", this.visibleHandler);
     this.systemDark.removeEventListener("change", this.themeHandler);
-    this.clearWakeTimer();
-    this.ticker.stop();
-    this.ticker.remove(this.updateFrame);
-    this.ticker.remove(this.renderFrame);
-    this.ticker.destroy();
-    this.bell.destroy();
+    this.suspend();
     this.particles.releaseAll();
-    this.busserSweeps.clear();
-    this.busserGraphics.clear();
     if (this.app.renderer) this.app.destroy(true);
   }
   hitTest(x: number, y: number) {
-    return (
-      this.hits.find(
-        (hit) =>
-          x >= hit.rect.x &&
-          y >= hit.rect.y &&
-          x <= hit.rect.x + hit.rect.width &&
-          y <= hit.rect.y + hit.rect.height,
-      ) ?? null
+    // Browsers can report whole pixels for a fractional layout. Assign
+    // each shared edge to the station that starts there.
+    const contains = (box: Rect) =>
+      x >= Math.floor(box.x) &&
+      y >= Math.floor(box.y) &&
+      x < Math.floor(box.x + box.width) &&
+      y < Math.floor(box.y + box.height);
+    return this.hits.find(
+      ({ rect, blockedPlacement: placement }) =>
+        contains(rect) ||
+        (placement?.kind === "pass" &&
+          (contains(placement.cookBounds) || contains(placement.ticket))),
     );
   }
-  focus(id: string | null) {
+  focus(id: SelectionId | null) {
     if (this.focusedId === id) {
-      if (id) this.reveal(id);
+      if (typeof id === "string") this.reveal(id);
       return;
     }
     this.focusedId = id;
-    if (id && this.reveal(id)) return;
+    if (typeof id === "string" && this.reveal(id)) return;
     if (this.layout && this.view === "kitchen") {
-      this.drawStations(performance.now());
       destroyChildren(this.boardLayer);
       this.drawBoard(paletteIndex(this.resolvedTheme()));
-      this.invalidate();
+      this.layoutChanged();
     } else if (this.view === "freezer") {
       this.redraw();
     }
@@ -444,50 +421,39 @@ export class KitchenScene {
     this.setPage(this.requestedPage + 1);
   }
   reveal(id: string) {
-    if (!this.app.renderer || this.view !== "kitchen") return false;
-    const occupiedIds = this.stationSlots.filter(
-        (slot): slot is string => slot !== null,
-      ),
-      index = occupiedIds.indexOf(id);
-    if (index < 0) return false;
-    const layout = computeLayout(
-        this.host.clientWidth || innerWidth,
-        this.host.clientHeight || innerHeight,
-        this.stationSlots,
-        this.requestedPage,
-      ),
-      page = Math.floor(index / layout.capacity);
-    if (page === layout.pageIndex) return false;
-    this.setPage(page);
-    return true;
+    if (!this.layout || this.view !== "kitchen") return false;
+    const index = this.stationSlots.filter((slot) => slot !== null).indexOf(id);
+    return index >= 0 && this.setPage(Math.floor(index / this.layout.capacity));
   }
   private setPage(page: number) {
-    if (!this.app.renderer || this.view !== "kitchen") return;
-    const layout = computeLayout(
-      this.host.clientWidth || innerWidth,
-      this.host.clientHeight || innerHeight,
-      this.stationSlots,
-      page,
-    );
-    if (layout.pageIndex === this.layout?.pageIndex) return;
-    this.requestedPage = layout.pageIndex;
+    if (
+      !this.layout ||
+      this.view !== "kitchen" ||
+      page === this.layout.pageIndex ||
+      page < 0 ||
+      page >= this.layout.pageCount
+    )
+      return false;
+    this.requestedPage = page;
     this.redraw();
+    return true;
   }
   metrics(): SceneMetrics {
     const idlePoses: Record<string, IdlePose> = {},
       stateIndicators: Record<string, number> = {},
       stationCells: Record<string, Rect> = {},
-      stationNameBounds: Record<string, Rect & { text: string }> = {},
-      stationStatusBounds: Record<string, Rect & { text: string }> = {},
+      stationNameBounds: Record<string, TextBounds> = {},
+      stationStatusBounds: Record<string, TextBounds> = {},
+      blockedPlacements: SceneMetrics["blockedPlacements"] = {},
       activeFocusBounds: Record<string, Rect> = {},
       activeFocusCornerSizes: Record<string, number> = {},
       snapshot = this.store.snapshot(),
       agents = [...snapshot.visibleAgents.values()];
     for (const agent of agents) {
       const pose = this.idlePoses.get(agent.id);
-      if (agent.targetState === "idle" && pose) idlePoses[agent.id] = pose;
-      stateIndicators[agent.targetState] =
-        (stateIndicators[agent.targetState] ?? 0) + 1;
+      if (agent.state === "idle" && pose) idlePoses[agent.id] = pose;
+      const state = agent.stateKnown === false ? "unknown" : agent.state;
+      stateIndicators[state] = (stateIndicators[state] ?? 0) + 1;
     }
     for (const station of this.layout?.stations ?? []) {
       const view = this.stationViews.get(station.id);
@@ -498,23 +464,18 @@ export class KitchenScene {
         width: station.width,
         height: station.height,
       };
-      const name = view.name.getBounds(),
-        status = view.label.getBounds();
-      stationNameBounds[station.id] = {
-        x: name.x,
-        y: name.y,
-        width: name.width,
-        height: name.height,
-        text: view.name.text,
-      };
-      stationStatusBounds[station.id] = {
-        x: status.x,
-        y: status.y,
-        width: status.width,
-        height: status.height,
-        text: view.label.text,
-      };
-      if (snapshot.selectedId === station.id || this.focusedId === station.id) {
+      stationNameBounds[station.id] = textBounds(view.name);
+      stationStatusBounds[station.id] = textBounds(view.label);
+      const placement = this.retainedBlocked.get(station.id);
+      if (this.stationLayer.visible && placement)
+        blockedPlacements[station.id] = {
+          ...placement,
+          exiting: !view.timer.visible,
+          timerText: textBounds(view.timer),
+          ticketText: view.ticket.visible ? textBounds(view.ticket) : null,
+          stubText: view.stub.visible ? textBounds(view.stub) : null,
+        };
+      if (this.stationLayer.visible && view.selectionCornerSize !== null) {
         const focus = view.selection.getBounds();
         activeFocusBounds[station.id] = {
           x: focus.x,
@@ -522,20 +483,17 @@ export class KitchenScene {
           width: focus.width,
           height: focus.height,
         };
-        if (view.selectionCornerSize !== null)
-          activeFocusCornerSizes[station.id] = view.selectionCornerSize;
+        activeFocusCornerSizes[station.id] = view.selectionCornerSize;
       }
     }
     const activeParticles = this.particles.activeCount,
       activeTransitions = this.transitions.activeCount(),
       activeBusserSweeps = this.busserSweeps.size,
-      blockedIndicators = agents.filter(
-        (agent) => agent.targetState === "blocked",
-      ).length;
+      blockedIndicators = snapshot.blocked.length;
     return {
       renderCount: this.renderCount,
       rafCount: this.rafCount,
-      drawCalls: this.lastDrawCalls,
+      drawCalls: this.drawCalls,
       stationRebuilds: this.stationRebuilds,
       stationDisposals: this.stationDisposals,
       idlePoses,
@@ -547,7 +505,7 @@ export class KitchenScene {
       stationStatusBounds,
       activeFocusBounds,
       activeFocusCornerSizes,
-      blockedPlacements: { ...this.blockedPlacementMetrics },
+      blockedPlacements,
       blockedIndicators,
       escalationBlockedAgents: this.escalationBlockedAgents,
       page: {
@@ -570,7 +528,7 @@ export class KitchenScene {
         activeParticles,
         activeTransitions,
         activeBusserSweeps,
-        continuous: this.hasContinuousMotion(agents),
+        continuous: this.view === "kitchen" && this.hasContinuousMotion(),
         preferenceChanges: this.preferenceChanges,
       },
     };
@@ -581,8 +539,9 @@ export class KitchenScene {
       this.systemDark.matches,
     );
   }
-  reconcile(force = false) {
+  private reconcile(force = false) {
     const snapshot = this.store.snapshot();
+    this.idlePoses.retain(snapshot.agents);
     if (this.reducedMotion || !this.atmosphereHasWork(snapshot)) {
       this.lastSteam.clear();
       this.particles.releaseAll();
@@ -593,47 +552,36 @@ export class KitchenScene {
       return;
     }
     if (snapshot.mode === "disconnected") this.suspend();
-    const now = performance.now();
-    this.store.reconcileRendered(undefined, force);
     if (force) {
       this.transitions.reconcile();
       this.retainedBlocked.clear();
     }
-    const ids = [...snapshot.visibleAgents.keys()],
-      liveIds = ids.join("|"),
-      boardIds = snapshot.board.map((entry) => entry.id).join("|"),
-      boardSelection = snapshot.board.some(
-        (item) => item.id === snapshot.selectedId,
-      )
-        ? snapshot.selectedId
-        : null;
+    this.collisionIds = stationCollisionIds([
+      ...snapshot.visibleAgents.values(),
+    ]);
+    const liveIds = [...snapshot.visibleAgents.keys()],
+      boardSelection =
+        typeof snapshot.selectedId === "number" ? snapshot.selectedId : null;
     if (
       !this.layout ||
-      liveIds !== this.lastLiveIds ||
-      boardIds !== this.lastBoardIds ||
+      !sameIds(liveIds, this.lastLiveIds) ||
+      snapshot.board !== this.lastBoard ||
       boardSelection !== this.boardSelection ||
       this.lastTheme !== this.resolvedTheme() ||
       this.lastAtmosphere !== snapshot.settings.atmosphere
     )
-      this.redraw();
-    else if (this.view === "kitchen") this.drawStations(now);
-    this.invalidate();
+      this.redraw(liveIds);
+    else this.invalidate();
   }
-  private redraw() {
+  private redraw(liveIds = [...this.store.snapshot().visibleAgents.keys()]) {
     if (!this.app.renderer) return;
     const snapshot = this.store.snapshot();
     this.lastTheme = this.resolvedTheme();
     this.lastAtmosphere = snapshot.settings.atmosphere;
-    const liveIds = [...snapshot.visibleAgents.keys()],
-      liveKey = liveIds.join("|"),
-      rosterChanged = liveKey !== this.lastLiveIds;
-    this.lastLiveIds = liveKey;
-    this.lastBoardIds = snapshot.board.map((entry) => entry.id).join("|");
-    this.boardSelection = snapshot.board.some(
-      (item) => item.id === snapshot.selectedId,
-    )
-      ? snapshot.selectedId
-      : null;
+    this.lastLiveIds = liveIds;
+    this.lastBoard = snapshot.board;
+    this.boardSelection =
+      typeof snapshot.selectedId === "number" ? snapshot.selectedId : null;
     const width = this.host.clientWidth || innerWidth,
       height = this.host.clientHeight || innerHeight,
       nextSlots = reconcileStationSlots(this.stationSlots, liveIds);
@@ -645,9 +593,15 @@ export class KitchenScene {
     );
     const occupiedIds = nextSlots.filter((id): id is string => id !== null),
       anchor = [this.focusedId, snapshot.selectedId].find(
-        (id): id is string => id !== null && occupiedIds.includes(id),
+        (id): id is string =>
+          typeof id === "string" && occupiedIds.includes(id),
       );
-    if (rosterChanged && anchor && !nextLayout.visibleIds.includes(anchor))
+    if (
+      anchor &&
+      this.layout?.pageIndex === this.requestedPage &&
+      this.layout.visibleIds.includes(anchor) &&
+      !nextLayout.visibleIds.includes(anchor)
+    )
       nextLayout = computeLayout(
         width,
         height,
@@ -655,27 +609,37 @@ export class KitchenScene {
         Math.floor(occupiedIds.indexOf(anchor) / nextLayout.capacity),
       );
     this.requestedPage = nextLayout.pageIndex;
-    const layoutChanged =
+    const resized =
+      this.app.screen.width !== width || this.app.screen.height !== height;
+    if (
       this.layout &&
-      (this.layout.wall.width !== width ||
-        this.app.renderer.height !== height ||
+      (resized ||
         nextSlots.length !== this.stationSlots.length ||
-        this.layout.visibleIds.join("|") !== nextLayout.visibleIds.join("|"));
-    if (layoutChanged) {
+        !sameIds(this.layout.visibleIds, nextLayout.visibleIds))
+    ) {
       this.transitions.reconcile();
       this.retainedBlocked.clear();
-      this.busserSweeps.clear();
-      for (const graphic of this.busserGraphics.values()) {
-        this.busserLayer.removeChild(graphic);
-        graphic.destroy();
-      }
-      this.busserGraphics.clear();
-      this.store.reconcileRendered(undefined, true);
+    }
+    // A departing cook can finish the sweep only while its station is vacant.
+    for (const [id, { rect }] of this.busserSweeps) {
+      if (
+        resized ||
+        this.view !== "kitchen" ||
+        snapshot.visibleAgents.has(id) ||
+        nextLayout.stations.some(
+          (station) =>
+            station.x < rect.x + rect.width &&
+            rect.x < station.x + station.width &&
+            station.y < rect.y + rect.height &&
+            rect.y < station.y + station.height,
+        )
+      )
+        this.finishSweep(id);
     }
     this.stationSlots = nextSlots;
     this.layout = nextLayout;
     this.publishPage();
-    this.app.renderer.resize(width, height);
+    if (resized) this.app.renderer.resize(width, height);
     const kitchen = this.view === "kitchen";
     this.stationLayer.visible = kitchen;
     this.particleLayer.visible = kitchen;
@@ -688,6 +652,10 @@ export class KitchenScene {
       workingContact: 0,
       freezerAccents: 0,
     };
+    // Only objects in the room being painted can receive a click.
+    this.hits = [];
+    this.spiritAccents = {};
+    this.spiritPoseBounds = {};
     this.materialMetrics = {
       wallPlanes: 0,
       floorSeams: 0,
@@ -697,11 +665,8 @@ export class KitchenScene {
     if (kitchen) {
       this.freezerLayout = null;
       this.drawRoom();
-      this.drawStations(performance.now());
     } else {
       this.particles.releaseAll();
-      this.blockedPlacementMetrics = {};
-      this.hits = [];
       this.freezerLayout = computeFreezerLayout(
         width,
         height,
@@ -709,28 +674,23 @@ export class KitchenScene {
       );
       this.drawFreezer();
     }
-    this.invalidate();
+    this.layoutChanged();
   }
   private drawFreezer() {
     const layout = this.freezerLayout;
     if (!layout) return;
-    for (const id of Object.keys(this.spiritAccents))
-      delete this.spiritAccents[id];
-    for (const id of Object.keys(this.spiritPoseBounds))
-      delete this.spiritPoseBounds[id];
-    const p = getTheme().palette,
-      index = paletteIndex(this.resolvedTheme()),
+    const index = paletteIndex(this.resolvedTheme()),
       g = new Graphics();
     destroyChildren(this.room);
     g.rect(0, 0, layout.room.width, layout.room.height)
-      .fill(p.scene.steel[2][index])
+      .fill(tokens.scene.steel[2][index])
       .rect(
         layout.inner.x,
         layout.inner.y,
         layout.inner.width,
         layout.inner.height,
       )
-      .fill(p.scene.steel[0][index])
+      .fill(tokens.scene.steel[0][index])
       .rect(
         layout.floor.x,
         layout.floor.y,
@@ -742,7 +702,7 @@ export class KitchenScene {
       meat: tokens.freezer.meat,
       crate: tokens.freezer.crate,
       produce: tokens.freezer.produce,
-      sack: p.scene.coat[index],
+      sack: tokens.scene.coat[index],
     } as const;
     const cube = tokens.freezer.cubes,
       cubeSize = cube.size,
@@ -769,9 +729,9 @@ export class KitchenScene {
       layout.door.width + tokens.freezer.door.frame * 2,
       layout.door.height + tokens.freezer.door.frame * 2,
     )
-      .fill(p.scene.ink)
+      .fill(tokens.scene.ink)
       .rect(layout.door.x, layout.door.y, layout.door.width, layout.door.height)
-      .fill(p.scene.steel[1][index])
+      .fill(tokens.scene.steel[1][index])
       .rect(
         layout.door.x + tokens.freezer.door.panelInset,
         layout.door.y + tokens.freezer.door.panelInset,
@@ -779,7 +739,7 @@ export class KitchenScene {
         layout.door.height - tokens.freezer.door.panelInset * 2,
       )
       .stroke({
-        color: p.scene.steel[2][index],
+        color: tokens.scene.steel[2][index],
         width: tokens.freezer.door.panelStroke,
       })
       .rect(
@@ -788,31 +748,31 @@ export class KitchenScene {
         tokens.freezer.door.hinge.width,
         tokens.freezer.door.hinge.height,
       )
-      .fill(p.scene.ink)
+      .fill(tokens.scene.ink)
       .rect(
         layout.door.x + tokens.freezer.door.hinge.x,
         layout.door.y + layout.door.height - tokens.freezer.door.hinge.bottom,
         tokens.freezer.door.hinge.width,
         tokens.freezer.door.hinge.height,
       )
-      .fill(p.scene.ink)
+      .fill(tokens.scene.ink)
       .rect(
         layout.door.x + layout.door.width - tokens.freezer.door.latch.right,
         layout.door.y + layout.door.height / 2,
         tokens.freezer.door.latch.width,
         tokens.freezer.door.latch.height,
       )
-      .fill(p.scene.ink);
+      .fill(tokens.scene.ink);
     for (const [rackIndex, rack] of layout.racks.entries()) {
       g.rect(rack.x, rack.y, rack.width, rack.height).stroke({
-        color: p.scene.ink,
+        color: tokens.scene.ink,
         width: tokens.freezer.rack.borderWidth,
       });
       for (let shelf = 1; shelf <= tokens.freezer.rack.shelfCount; shelf++) {
         const y =
           rack.y + (rack.height * shelf) / (tokens.freezer.rack.shelfCount + 1);
         g.rect(rack.x, y, rack.width, tokens.freezer.rack.shelfWidth).fill(
-          p.scene.ink,
+          tokens.scene.ink,
         );
         for (const item of tokens.freezer.rack.stock[rackIndex]![shelf - 1] ??
           []) {
@@ -826,7 +786,7 @@ export class KitchenScene {
               item.h,
               item.fill,
               stockFill[item.fill],
-              p.scene.ink,
+              tokens.scene.ink,
               tokens.freezer.ice[index],
               tokens.freezer.rack.fat,
               tokens.freezer.rack.crateRim,
@@ -837,7 +797,7 @@ export class KitchenScene {
     if (this.lastAtmosphere) {
       for (const frost of layout.frost)
         g.rect(frost.x, frost.y, frost.width, frost.height).fill({
-          color: p.scene.steel[1][index],
+          color: tokens.scene.steel[1][index],
           alpha: tokens.freezer.frost.alpha,
         });
       for (const [snowX, snowY] of tokens.freezer.snow.points)
@@ -858,13 +818,13 @@ export class KitchenScene {
       x += tokens.freezer.rivet.pitch
     )
       g.circle(x, tokens.freezer.rivet.y, tokens.freezer.rivet.radius)
-        .fill(p.scene.ink)
+        .fill(tokens.scene.ink)
         .circle(
           x,
           layout.room.height - tokens.freezer.rivet.y,
           tokens.freezer.rivet.radius,
         )
-        .fill(p.scene.ink);
+        .fill(tokens.scene.ink);
     this.room.addChild(g);
     const snapshot = this.store.snapshot();
     for (const slot of layout.spirits) {
@@ -889,11 +849,11 @@ export class KitchenScene {
         {
           coat: tokens.freezer.spirit.body,
           shadow: tokens.freezer.spirit.shadow,
-          ink: p.scene.ink,
+          ink: tokens.scene.ink,
           tongue: tokens.freezer.tongue,
         },
         slot.x > layout.floor.x + layout.floor.width / 2 ? -1 : 1,
-        sceneIdentityHash(entry.id) % tokens.freezer.cook.poses.length,
+        sceneIdentityHash(entry.sourceId) % tokens.freezer.cook.poses.length,
       );
       if (snapshot.selectedId === entry.id || this.focusedId === entry.id)
         spirit
@@ -904,7 +864,7 @@ export class KitchenScene {
             slot.height - tokens.freezer.spirit.focusInset * 2,
           )
           .stroke({
-            color: p.scene.ink,
+            color: tokens.scene.ink,
             width: tokens.freezer.spirit.focusStroke,
           });
       const name = new Text({
@@ -913,7 +873,7 @@ export class KitchenScene {
           tokens.freezer.slot.nameCharacters,
         ),
         style: worldText(
-          p.scene.ink,
+          tokens.scene.ink,
           Math.max(
             tokens.freezer.spirit.nameFont.min,
             u * tokens.freezer.spirit.nameFont.scale,
@@ -947,7 +907,7 @@ export class KitchenScene {
     if (statusText) {
       const status = new Text({
         text: statusText,
-        style: worldText(p.scene.ink, tokens.freezer.emptyPill.fontSize),
+        style: worldText(tokens.scene.ink, tokens.freezer.emptyPill.fontSize),
       });
       status.anchor.set(0.5);
       status.position.set(
@@ -959,42 +919,44 @@ export class KitchenScene {
     this.publishHits();
   }
   private drawRoom() {
-    const p = getTheme().palette,
-      index = paletteIndex(this.resolvedTheme()),
+    const index = paletteIndex(this.resolvedTheme()),
       l = this.layout,
       u = l.unit,
-      materials = p.scene.materials,
+      materials = tokens.scene.materials,
       horizon = l.wall.height,
       wainscotY = l.wall.height * materials.wall.wainscotStart;
     destroyChildren(this.room);
     this.boardLayer = new Container();
     const room = new Graphics()
       .rect(0, 0, l.wall.width, l.wall.height)
-      .fill(p.scene.wall[index])
+      .fill(tokens.scene.wall[index])
       .rect(0, wainscotY, l.wall.width, l.wall.height - wainscotY)
-      .fill(p.scene.wainscot[index]);
+      .fill(tokens.scene.wainscot[index]);
     const tileW = 9 * u,
       tileH = 4.5 * u;
     for (let y = wainscotY; y < l.wall.height; y += tileH) {
       const row = Math.round(y / tileH);
       for (let x = row % 2 ? -tileW / 2 : 0; x < l.wall.width; x += tileW)
         room.rect(x, y, tileW, tileH).stroke({
-          color: p.scene.grout[index],
+          color: tokens.scene.grout[index],
           width: Math.max(1, u * 0.25),
         });
     }
     room
       .rect(0, wainscotY, l.wall.width, materials.highlight.height * u)
-      .fill({ color: p.scene.wall[index], alpha: materials.highlight.alpha })
+      .fill({
+        color: tokens.scene.wall[index],
+        alpha: materials.highlight.alpha,
+      })
       .rect(0, l.wall.height - u, l.wall.width, u)
-      .fill(p.scene.trim[index])
+      .fill(tokens.scene.trim[index])
       .rect(
         0,
         l.wall.height,
         l.wall.width,
-        this.app.renderer.height - l.wall.height,
+        this.app.screen.height - l.wall.height,
       )
-      .fill(p.scene.floor[index]);
+      .fill(tokens.scene.floor[index]);
     for (let x = 0; x <= l.wall.width; x += materials.seam.spacing * u) {
       room
         .moveTo(
@@ -1002,9 +964,9 @@ export class KitchenScene {
             (x - l.wall.width / 2) * materials.seam.perspective,
           horizon,
         )
-        .lineTo(x, this.app.renderer.height)
+        .lineTo(x, this.app.screen.height)
         .stroke({
-          color: p.scene.floorSeam[index],
+          color: tokens.scene.floorSeam[index],
           width: Math.max(1, materials.seam.width * u),
           alpha: materials.seam.alpha,
         });
@@ -1018,9 +980,8 @@ export class KitchenScene {
     this.drawPass(index);
     this.room.addChild(this.boardLayer);
   }
-  private drawWindow(index: number) {
-    const p = getTheme().palette,
-      atmosphere = p.scene.atmosphere.window,
+  private drawWindow(index: 0 | 1) {
+    const atmosphere = tokens.scene.atmosphere.window,
       u = this.layout.unit,
       dark = index === 1,
       x = 8 * u,
@@ -1029,160 +990,161 @@ export class KitchenScene {
       h = 17 * u,
       g = new Graphics()
         .rect(
-          x - 2 * u + p.scene.materials.contactShadow.offset * u,
-          y - 2 * u + p.scene.materials.contactShadow.offset * u,
+          x - 2 * u + tokens.scene.materials.contactShadow.offset * u,
+          y - 2 * u + tokens.scene.materials.contactShadow.offset * u,
           w + 4 * u,
           h + 4 * u,
         )
         .fill({
-          color: p.scene.shadow,
-          alpha: p.scene.materials.contactShadow.alpha,
+          color: tokens.scene.shadow,
+          alpha: tokens.scene.materials.contactShadow.alpha,
         })
         .rect(x - 2 * u, y - 2 * u, w + 4 * u, h + 4 * u)
-        .fill(p.scene.wood[index])
+        .fill(tokens.scene.wood[index])
         .rect(x, y, w, h)
-        .fill(p.scene.sky[index]);
+        .fill(tokens.scene.sky[index]);
     if (this.lastAtmosphere && dark) {
       const [moonX, moonY, moonRadius] = atmosphere.moon;
       g.circle(x + moonX * u, y + moonY * u, moonRadius * u).fill(
-        p.scene.cloud,
+        tokens.scene.cloud,
       );
       for (const point of atmosphere.stars)
         g.circle(
           x + point[0] * u,
           y + point[1] * u,
           Math.max(1, atmosphere.starRadius * u),
-        ).fill(p.scene.cloud);
+        ).fill(tokens.scene.cloud);
       this.atmosphereMetrics.window = atmosphere.stars.length + 1;
     } else if (this.lastAtmosphere) {
       for (const [cloudX, cloudY, width, height] of atmosphere.clouds)
         g.ellipse(x + cloudX * u, y + cloudY * u, width * u, height * u).fill(
-          p.scene.cloud,
+          tokens.scene.cloud,
         );
       this.atmosphereMetrics.window = atmosphere.clouds.length;
     }
     g.rect(x + w / 2 - u / 2, y, u, h)
-      .fill(p.scene.wood[index])
+      .fill(tokens.scene.wood[index])
       .rect(x, y + h / 2 - u / 2, w, u)
-      .fill(p.scene.wood[index])
+      .fill(tokens.scene.wood[index])
       .rect(x + 20 * u, y + h - 4 * u, 3 * u, 3 * u)
-      .fill(p.scene.ink)
+      .fill(tokens.scene.ink)
       .rect(x + 19 * u, y + h - 2 * u, 5 * u, 2 * u)
-      .fill(p.scene.ink);
+      .fill(tokens.scene.ink);
     this.room.addChild(g);
     this.materialMetrics.fixtureShadows++;
   }
-  private drawBoard(index: number) {
-    const p = getTheme().palette,
-      u = this.layout.unit,
-      width = Math.min(92 * u, this.layout.wall.width * 0.36),
-      x = (this.layout.wall.width - width) / 2,
-      y = 4 * u,
-      height = Math.max(22 * u, this.layout.wall.height - 15 * u);
-    this.boardMetrics = { headers: [], rows: [], strokedIds: [] };
+  private drawBoard(index: 0 | 1) {
+    const { unit: u, wall } = this.layout,
+      compact = wall.width <= 600,
+      width = Math.min(92 * u, wall.width * (compact ? 0.48 : 0.36)),
+      x = (wall.width - width) / 2,
+      y = compact ? 64 + 2 * u : 4 * u,
+      height = wall.height - y - 10 * u,
+      rowHeight = Math.floor((height - 2 * u) / 4);
+    this.boardMetrics = { frame: null, headers: [], rows: [], strokedIds: [] };
+    this.hits = this.hits.filter((hit) => hit.kind !== "board");
+    // If the toolbar leaves no room for legible rows, the Freezer still
+    // lists every retained session.
+    if (rowHeight < 11) return;
+    const frame = {
+        x: x - 2 * u,
+        y: y - 2 * u,
+        width: width + 4 * u,
+        height: height + 4 * u,
+      },
+      chalk = tokens.scene.chalk[index],
+      style = worldText(
+        chalk,
+        Math.max(8, Math.min(12, Math.floor(rowHeight * 0.63))),
+      ),
+      top = y + u,
+      left = x + 3 * u,
+      right = x + width - 3 * u;
+    this.boardMetrics.frame = frame;
     this.boardLayer.addChild(
       new Graphics()
-        .rect(x - 2 * u, y - 2 * u, width + 4 * u, height + 4 * u)
-        .fill(p.scene.wood[index])
+        .rect(frame.x, frame.y, frame.width, frame.height)
+        .fill(tokens.scene.wood[index])
         .rect(x, y, width, height)
-        .fill(p.scene.chalkboard[index])
-        .rect(x + 3 * u, y + 9 * u, 9 * u, Math.max(1, 0.6 * u))
-        .fill(p.scene.chalk[index]),
+        .fill(tokens.scene.chalkboard[index])
+        .rect(left, top + rowHeight - 1, right - left, 1)
+        .fill(chalk),
     );
     const title = new Text({
-      text: "86",
-      style: worldText(p.scene.chalk[index], Math.max(8, 4 * u)),
-    });
-    title.position.set(x + 3 * u, y + 1 * u);
-    const cook = new Text({
-        text: BOARD_HEADERS[0],
-        style: worldText(p.scene.chalk[index], Math.max(8, 2.1 * u)),
+        text: "86",
+        style: worldText(chalk, Math.min(4 * u, rowHeight - 2)),
       }),
-      headings = new Text({
-        text: BOARD_HEADERS[1],
-        style: worldText(p.scene.chalk[index], Math.max(8, 2.1 * u)),
+      cook = new Text({ text: BOARD_HEADERS[0], style }),
+      time = new Text({ text: BOARD_HEADERS[1], style });
+    title.anchor.set(0, 0.5);
+    title.position.set(left, top + rowHeight / 2);
+    cook.anchor.set(0, 0.5);
+    cook.position.set(left + title.width + u, title.y);
+    time.anchor.set(1, 0.5);
+    time.position.set(right, title.y);
+    this.boardLayer.addChild(title, cook, time);
+    this.boardMetrics.headers = [cook.text, time.text];
+    const { selectedId, board } = this.store.snapshot();
+    for (const [i, entry] of board.slice(-3).entries()) {
+      const rect = {
+        x: left,
+        y: top + rowHeight * (i + 1),
+        width: right - left,
+        height: rowHeight,
+      };
+      if (selectedId === entry.id || this.focusedId === entry.id) {
+        this.boardLayer.addChild(
+          new Graphics()
+            .rect(left - u, rect.y, rect.width + 2 * u, rect.height)
+            .stroke({ color: chalk, width: Math.max(1, u * 0.5) }),
+        );
+        this.boardMetrics.strokedIds.push(entry.id);
+      }
+      const [fullName, elapsed] = boardPaintStrings(entry),
+        facts = new Text({ text: elapsed, style }),
+        name = new Text({ text: fullName, style }),
+        available = rect.width - facts.width - 2 * u;
+      // Measure with the same pixel font and fallback glyphs that Pixi draws.
+      for (
+        let limit = Math.min(48, Array.from(fullName).length - 1);
+        limit >= 0 && name.width > available;
+        limit--
+      )
+        name.text = compactPixelText(fullName, limit);
+      name.anchor.set(0, 0.5);
+      name.position.set(left, rect.y + rect.height / 2);
+      facts.anchor.set(1, 0.5);
+      facts.position.set(right, name.y);
+      this.boardLayer.addChild(name, facts);
+      this.boardMetrics.rows.push({
+        id: entry.id,
+        text: [name.text, facts.text],
+        rect,
       });
-    cook.position.set(title.x + title.width, y + 1 * u);
-    headings.anchor.set(1, 0);
-    headings.position.set(x + width - 3 * u, y + 1 * u);
-    this.boardLayer.addChild(title, cook, headings);
-    this.boardMetrics.headers = [cook.text, headings.text];
-    this.hits = this.hits.filter((hit) => hit.kind !== "board");
-    this.store
-      .snapshot()
-      .board.slice(-3)
-      .forEach((entry, i) =>
-        this.drawBoardRow(
-          entry,
-          x + 3 * u,
-          y + (12 + i * 6) * u,
-          width - 6 * u,
-          index,
-        ),
-      );
+      this.hits.push({ kind: "board", id: entry.id, rect });
+    }
   }
-  private drawBoardRow(
-    entry: BoardEntry,
-    x: number,
-    y: number,
-    width: number,
-    index: number,
-  ) {
-    const p = getTheme().palette,
-      u = this.layout.unit,
-      stroked =
-        this.store.snapshot().selectedId === entry.id ||
-        this.focusedId === entry.id;
-    if (stroked)
-      this.boardLayer.addChild(
-        new Graphics()
-          .rect(x - u, y - u, width, 5 * u)
-          .stroke({ color: p.scene.chalk[index], width: Math.max(1, u * 0.5) }),
-      );
-    const style = worldText(p.scene.chalk[index], Math.max(8, 2.1 * u)),
-      [nameText, factsText] = boardPaintStrings(entry),
-      name = new Text({ text: nameText, style }),
-      facts = new Text({ text: factsText, style });
-    name.position.set(x, y);
-    facts.anchor.set(1, 0);
-    facts.position.set(x + width, y);
-    name.eventMode = "static";
-    name.cursor = "pointer";
-    name.on("pointertap", () => this.store.select(entry.id));
-    this.boardLayer.addChild(name, facts);
-    this.boardMetrics.rows.push({
-      id: entry.id,
-      text: [name.text, facts.text],
-    });
-    if (stroked) this.boardMetrics.strokedIds.push(entry.id);
-    this.hits.push({
-      kind: "board",
-      id: entry.id,
-      rect: { x, y, width, height: 5 * u },
-    });
-  }
-  private drawShelfAndDoor(index: number) {
-    const p = getTheme().palette,
-      atmosphere = p.scene.atmosphere.shelf,
+  private drawShelfAndDoor(index: 0 | 1) {
+    const atmosphere = tokens.scene.atmosphere.shelf,
       u = this.layout.unit,
       x = this.layout.wall.width - 73 * u;
     const shelf = new Graphics()
       .rect(
-        x + p.scene.materials.contactShadow.offset * u,
-        9 * u + p.scene.materials.contactShadow.offset * u,
+        x + tokens.scene.materials.contactShadow.offset * u,
+        9 * u + tokens.scene.materials.contactShadow.offset * u,
         30 * u,
         2 * u,
       )
       .fill({
-        color: p.scene.shadow,
-        alpha: p.scene.materials.contactShadow.alpha,
+        color: tokens.scene.shadow,
+        alpha: tokens.scene.materials.contactShadow.alpha,
       })
       .rect(x, 9 * u, 30 * u, 2 * u)
-      .fill(p.scene.wood[index]);
+      .fill(tokens.scene.wood[index]);
     if (this.lastAtmosphere) {
       for (const [potX, potY, width, height] of atmosphere.pots)
         shelf.ellipse(x + potX * u, potY * u, width * u, height * u).stroke({
-          color: p.scene.stationName[index],
+          color: tokens.scene.stationName[index],
           width: atmosphere.strokeWidth * u,
         });
       this.atmosphereMetrics.shelf = atmosphere.pots.length;
@@ -1195,33 +1157,32 @@ export class KitchenScene {
     this.room.addChild(
       new Graphics()
         .rect(
-          door.frame.x + p.scene.materials.contactShadow.offset * u,
-          door.frame.y + p.scene.materials.contactShadow.offset * u,
+          door.frame.x + tokens.scene.materials.contactShadow.offset * u,
+          door.frame.y + tokens.scene.materials.contactShadow.offset * u,
           door.frame.width,
           door.frame.height,
         )
         .fill({
-          color: p.scene.shadow,
-          alpha: p.scene.materials.contactShadow.alpha,
+          color: tokens.scene.shadow,
+          alpha: tokens.scene.materials.contactShadow.alpha,
         })
         .rect(door.frame.x, door.frame.y, door.frame.width, door.frame.height)
-        .fill(p.scene.wood[index])
+        .fill(tokens.scene.wood[index])
         .rect(
           door.innerPanel.x,
           door.innerPanel.y,
           door.innerPanel.width,
           door.innerPanel.height,
         )
-        .fill(p.scene.ink)
+        .fill(tokens.scene.ink)
         .circle(door.knob.x, door.knob.y, door.knob.radius)
-        .fill(p.scene.brass),
+        .fill(tokens.scene.brass),
     );
     this.materialMetrics.fixtureShadows += 2;
   }
-  private drawPass(index: number) {
-    const p = getTheme().palette,
-      atmosphereTokens = p.scene.atmosphere.pass,
-      materialTokens = p.scene.materials,
+  private drawPass(index: 0 | 1) {
+    const atmosphereTokens = tokens.scene.atmosphere.pass,
+      materialTokens = tokens.scene.materials,
       passTokens = materialTokens.pass,
       u = this.layout.unit,
       pass = this.layout.pass,
@@ -1237,7 +1198,7 @@ export class KitchenScene {
         pass.y + poolY * u,
         pass.width * poolWidth,
         poolHeight * u,
-      ).fill({ color: p.semantic.tungstenDark, alpha: poolOpacity });
+      ).fill({ color: tokens.semantic.tungstenDark, alpha: poolOpacity });
       this.atmosphereMetrics.pass++;
     }
     if (atmosphere)
@@ -1250,18 +1211,18 @@ export class KitchenScene {
           [bulbX, bulbY, bulbWidth, bulbHeight] = atmosphereTokens.bulb,
           [lightY, lightWidth, lightHeight] = atmosphereTokens.pool;
         g.rect(x + stemX * u, pass.y + stemY * u, stemWidth * u, stemHeight * u)
-          .fill(p.scene.ink)
+          .fill(tokens.scene.ink)
           .rect(x + topX * u, pass.y + topY * u, topWidth * u, topHeight * u)
-          .fill(p.scene.brass)
+          .fill(tokens.scene.brass)
           .rect(
             x + shadeX * u,
             pass.y + shadeY * u,
             shadeWidth * u,
             shadeHeight * u,
           )
-          .fill(p.scene.brass)
+          .fill(tokens.scene.brass)
           .rect(x + rimX * u, pass.y + rimY * u, rimWidth * u, rimHeight * u)
-          .fill(p.scene.copper)
+          .fill(tokens.scene.copper)
           .rect(
             x + bulbX * u,
             pass.y + bulbY * u,
@@ -1283,7 +1244,7 @@ export class KitchenScene {
       (passTokens.shadowHeight + materialTokens.contactShadow.height) * u,
     )
       .fill({
-        color: p.scene.shadow,
+        color: tokens.scene.shadow,
         alpha: materialTokens.contactShadow.alpha,
       })
       .rect(
@@ -1292,7 +1253,7 @@ export class KitchenScene {
         pass.width,
         passTokens.topHeight * u,
       )
-      .fill(p.scene.steel[1][index])
+      .fill(tokens.scene.steel[1][index])
       .rect(
         pass.x,
         pass.y + passTokens.topY * u,
@@ -1300,7 +1261,7 @@ export class KitchenScene {
         materialTokens.bevel.topHeight * u,
       )
       .fill({
-        color: p.scene.steel[0][index],
+        color: tokens.scene.steel[0][index],
         alpha: materialTokens.highlight.alpha,
       })
       .rect(
@@ -1309,7 +1270,7 @@ export class KitchenScene {
         pass.width,
         passTokens.frontHeight * u,
       )
-      .fill(p.scene.steel[0][index])
+      .fill(tokens.scene.steel[0][index])
       .rect(
         pass.x,
         pass.y +
@@ -1321,20 +1282,20 @@ export class KitchenScene {
         pass.width,
         materialTokens.bevel.frontHeight * u,
       )
-      .fill(p.scene.steel[2][index])
+      .fill(tokens.scene.steel[2][index])
       .rect(pass.x, pass.y + 16 * u, pass.width, 2 * u)
-      .fill(p.scene.steel[2][index])
+      .fill(tokens.scene.steel[2][index])
       .rect(pass.x + 2 * u, pass.y + 11 * u, pass.width - 4 * u, 0.7 * u)
-      .fill(p.scene.steel[1][index])
+      .fill(tokens.scene.steel[1][index])
       .rect(pass.x + 3 * u, pass.y + 18 * u, pass.width - 6 * u, 3 * u)
-      .fill({ color: p.scene.shadow, alpha: 0.3 });
+      .fill({ color: tokens.scene.shadow, alpha: 0.3 });
     const bell = passBellGeometry(this.layout);
     g.rect(bell.base.x, bell.base.y, 6 * u, 1.4 * u)
-      .fill(p.scene.copper)
+      .fill(tokens.scene.copper)
       .ellipse(bell.base.x + 3 * u, pass.y + 3.3 * u, 2 * u, 2.6 * u)
-      .fill(p.scene.brass)
+      .fill(tokens.scene.brass)
       .rect(bell.base.x + 2.6 * u, pass.y + 0.2 * u, 0.8 * u, u)
-      .fill(p.scene.ink);
+      .fill(tokens.scene.ink);
     this.room.addChild(g);
     this.materialMetrics.fixtureShadows++;
     this.materialMetrics.passEdges = 3;
@@ -1347,48 +1308,21 @@ export class KitchenScene {
     this.atmosphereMetrics.workingContact =
       this.lastAtmosphere &&
       (snapshot.mode === "live" || snapshot.mode === "demo")
-        ? [...snapshot.visibleAgents.values()].filter(
-            (agent) => agent.targetState === "working",
-          ).length
+        ? snapshot.working
         : 0;
     for (const id of this.retainedBlocked.keys()) {
       const agent = snapshot.visibleAgents.get(id);
-      if (!agent || (this.reducedMotion && agent.targetState !== "blocked"))
+      if (!agent || (this.reducedMotion && agent.state !== "blocked"))
         this.retainedBlocked.delete(id);
     }
-    const blockedIds = orderedBlockedAgents([
-        ...snapshot.visibleAgents.values(),
-      ]).map((agent) => agent.id),
+    const blockedIds = snapshot.blocked.map((agent) => agent.id),
       exiting = [...this.retainedBlocked.values()].filter(
         (retained) =>
-          snapshot.visibleAgents.get(retained.id)?.targetState !== "blocked",
+          snapshot.visibleAgents.get(retained.id)?.state !== "blocked",
       ),
-      placements = blockedPlacements(
-        this.layout,
-        blockedIds,
-        exiting,
-        blockedIds,
-      );
-    this.blockedPlacementMetrics = {};
-    const collisionIds = stationCollisionIds([
-      ...snapshot.visibleAgents.values(),
-    ]);
-    for (const [id, placement] of placements) {
-      const agent = snapshot.visibleAgents.get(id)!;
-      const retained = {
-        ...placement,
-        timerText: formatElapsed(
-          Math.max(0, Date.now() - Date.parse(agent.stateEnteredAt)),
-        ),
-      };
-      this.retainedBlocked.set(id, retained);
-      this.blockedPlacementMetrics[id] = { ...retained, exiting: false };
-    }
-    for (const retained of exiting)
-      this.blockedPlacementMetrics[retained.id] = {
-        ...retained,
-        exiting: true,
-      };
+      placements = blockedPlacements(this.layout, blockedIds, exiting);
+    for (const [id, placement] of placements)
+      this.retainedBlocked.set(id, placement);
     this.hits = this.hits.filter((hit) => hit.kind !== "station");
     for (const station of this.layout.stations) {
       const agent = snapshot.visibleAgents.get(station.id);
@@ -1396,9 +1330,8 @@ export class KitchenScene {
       active.add(agent.id);
       let view = this.stationViews.get(agent.id);
       if (!view) {
-        view = this.createStationView(agent);
+        view = this.createStationView();
         this.stationViews.set(agent.id, view);
-        this.stationNodes.set(agent.id, view.node);
       }
       this.updateStation(
         view,
@@ -1406,34 +1339,28 @@ export class KitchenScene {
         station,
         index,
         now,
-        placements.get(agent.id) ?? this.retainedBlocked.get(agent.id),
-        collisionIds.has(agent.id),
+        this.retainedBlocked.get(agent.id),
+        this.collisionIds.has(agent.id),
       );
       this.stationLayer.addChild(view.node);
-      const placement = placements.get(agent.id);
       this.hits.push({
         kind: "station",
         id: agent.id,
         rect: station,
-        blockedPlacement: placement
-          ? {
-              kind: placement.kind,
-              queueOrdinal: placement.queueOrdinal,
-              queueTotal: placement.queueTotal,
-            }
-          : undefined,
+        blockedPlacement: placements.get(agent.id),
       });
     }
     for (const [id, view] of this.stationViews)
       if (!active.has(id) && !this.busserSweeps.has(id))
         this.disposeStation(id, view);
+    this.drawEscalation(now);
     this.publishHits();
   }
   private publishHits() {
     const signature = this.hits
       .map(
         (hit) =>
-          `${hit.kind}:${hit.id}:${hit.rect.x}:${hit.rect.y}:${hit.rect.width}:${hit.rect.height}:${hit.blockedPlacement?.kind ?? ""}:${hit.blockedPlacement?.queueOrdinal ?? ""}:${hit.blockedPlacement?.queueTotal ?? ""}`,
+          `${hit.kind}:${JSON.stringify(hit.id)}:${hit.rect.x}:${hit.rect.y}:${hit.rect.width}:${hit.rect.height}:${hit.blockedPlacement?.ticket.x ?? ""}:${hit.blockedPlacement?.kind ?? ""}:${hit.blockedPlacement?.queueOrdinal ?? ""}:${hit.blockedPlacement?.queueTotal ?? ""}`,
       )
       .join("|");
     if (signature !== this.lastHitSignature) {
@@ -1448,38 +1375,44 @@ export class KitchenScene {
       capacity: this.layout?.capacity ?? 1,
       pageIndex: this.layout?.pageIndex ?? 0,
       pageCount: this.layout?.pageCount ?? 1,
-      pagerLayout: this.layout?.pagerLayout ?? "standard",
     };
   }
   private publishPage() {
     const page = this.pageMetadata(),
-      signature = `${page.totalCount}:${page.visibleCount}:${page.capacity}:${page.pageIndex}:${page.pageCount}:${page.pagerLayout}`;
+      signature = `${page.totalCount}:${page.visibleCount}:${page.capacity}:${page.pageIndex}:${page.pageCount}`;
     if (signature === this.lastPageSignature) return;
     this.lastPageSignature = signature;
     this.options.onPageLayout?.(page);
   }
-  private createStationView(agent: AgentMachine): StationView {
-    const p = getTheme().palette,
-      node = new Container(),
+  private createStationView(): StationView {
+    const node = new Container(),
       staticBody = new Graphics(),
       dynamicBody = new Graphics(),
       selection = new Graphics(),
       name = new Text({
-        text: stationWorkspaceLabel(agent.workspace).text,
-        style: worldText(p.scene.ink, 8),
+        text: "",
+        style: worldText(tokens.scene.ink, 8),
       }),
-      label = new Text({ text: "", style: worldText(p.scene.muted, 8) }),
+      label = new Text({ text: "", style: worldText(tokens.scene.muted, 8) }),
+      ticket = new Text({ style: worldText(tokens.white, 16) }),
+      stub = new Text({ style: worldText(tokens.white, 16) }),
       timer = new Text({
         text: "",
-        style: worldText(p.semantic.blockedText, 8),
-      }),
-      hit = new Rectangle();
+        style: worldText(tokens.semantic.blockedText, 8),
+      });
     name.anchor.set(0.5, 0);
     label.anchor.set(0.5, 0);
-    timer.anchor.set(0.5, 0);
-    timer.visible = false;
-    node.hitArea = hit;
-    node.addChild(staticBody, dynamicBody, timer, selection, name, label);
+    for (const badge of [ticket, stub, timer]) badge.anchor.set(0.5);
+    node.addChild(
+      staticBody,
+      dynamicBody,
+      ticket,
+      stub,
+      timer,
+      selection,
+      name,
+      label,
+    );
     return {
       node,
       staticBody,
@@ -1489,23 +1422,22 @@ export class KitchenScene {
       name,
       label,
       timer,
-      hit,
+      ticket,
+      stub,
       staticSignature: "",
       dynamicSignature: "",
-      dataSignature: "",
     };
   }
   private updateStation(
     view: StationView,
-    agent: AgentMachine,
+    agent: ObservedAgent,
     rect: Rect & { scale: number },
-    index: number,
+    index: 0 | 1,
     now: number,
     placement?: BlockedPlacement,
     colliding = false,
   ) {
     const snapshot = this.store.snapshot(),
-      p = getTheme().palette,
       u = this.layout.unit * rect.scale,
       {
         node,
@@ -1515,36 +1447,22 @@ export class KitchenScene {
         name,
         label,
         timer,
-        hit,
       } = view,
-      motion = sceneMotionPolicy(this.reducedMotion);
+      animate = !this.reducedMotion;
     node.position.set(rect.x, rect.y);
-    hit.x = 0;
-    hit.y = -3 * u;
-    hit.width = rect.width;
-    hit.height = rect.height + 3 * u;
-    const state = agent.targetState;
-    let transition = motion.transitions
-      ? this.transitions.sample(agent.id, now)
-      : null;
-    if (motion.transitions && agent.renderedState !== state && !transition) {
-      this.transitions.target(agent.id, agent.renderedState, state, now);
-      transition = this.transitions.sample(agent.id, now);
-    }
+    const state = agent.state;
+    const transition = animate ? this.transitions.sample(agent.id, now) : null;
     const counterY = 19 * u,
       home = { x: rect.x + rect.width / 2, y: rect.y + counterY },
       slot = placement?.cook ?? home,
-      blockedProgress = motion.travel
-        ? transition?.to === "blocked"
+      blockedProgress =
+        transition?.to === "blocked"
           ? transition.progress
           : transition?.from === "blocked"
             ? 1 - transition.progress
             : state === "blocked"
               ? 1
-              : 0
-        : state === "blocked"
-          ? 1
-          : 0,
+              : 0,
       eased =
         blockedProgress < 0.5
           ? 2 * blockedProgress * blockedProgress
@@ -1553,14 +1471,43 @@ export class KitchenScene {
       cookY = home.y + (slot.y - home.y) * eased - rect.y,
       passX = slot.x - rect.x,
       passY = slot.y - rect.y,
-      geometrySignature = `${index}:${u}:${rect.width}:${rect.height}:${agent.accentIndex}`;
-    if (view.staticSignature !== geometrySignature) {
+      pane = colliding ? (agent.paneId ?? agent.id) : undefined,
+      staticSignature = JSON.stringify([
+        index,
+        u,
+        rect.width,
+        rect.height,
+        agent.accentIndex,
+        agent.name,
+        agent.workspace,
+        pane,
+      ]);
+    if (view.staticSignature !== staticSignature) {
       const counterWidth = Math.max(20 * u, rect.width - 9 * u),
         left = 4.5 * u,
-        materialTokens = p.scene.materials,
+        materialTokens = tokens.scene.materials,
         stationTokens = materialTokens.station,
         accent = tokens.accents[agent.accentIndex]!;
-      view.staticSignature = geometrySignature;
+      view.staticSignature = staticSignature;
+      view.dynamicSignature = "";
+      // The name and counter stay put while the cook animates.
+      const available = rect.width - 2 * u;
+      name.style.fontSize = stationNameSize(u);
+      let limit = Math.max(
+        tokens.scene.layout.stationNameMinCharacters,
+        Math.floor(
+          available /
+            (name.style.fontSize *
+              tokens.scene.layout.stationNameCharacterWidth),
+        ),
+      );
+      let text = stationName(agent, limit, pane);
+      while (
+        limit > 1 &&
+        CanvasTextMetrics.measureText(text, name.style).width > available
+      )
+        text = stationName(agent, --limit, pane);
+      name.text = text;
       staticBody
         .clear()
         .rect(
@@ -1573,22 +1520,22 @@ export class KitchenScene {
             u,
         )
         .fill({
-          color: p.scene.shadow,
+          color: tokens.scene.shadow,
           alpha: materialTokens.contactShadow.alpha,
         })
         .rect(left, 1.5 * u, counterWidth, u)
-        .fill(p.scene.steel[2][index])
+        .fill(tokens.scene.steel[2][index])
         .rect(left, 1.5 * u, u, 6 * u)
-        .fill(p.scene.steel[2][index])
+        .fill(tokens.scene.steel[2][index])
         .rect(rect.width - 7 * u, -2 * u, u, 6 * u)
-        .fill(p.scene.steel[2][index])
+        .fill(tokens.scene.steel[2][index])
         .rect(rect.width - 6 * u, -2 * u, 5 * u, 3 * u)
         .fill(accent)
         .rect(left, counterY, counterWidth, stationTokens.topHeight * u)
-        .fill(p.scene.steel[1][index])
+        .fill(tokens.scene.steel[1][index])
         .rect(left, counterY, counterWidth, materialTokens.bevel.topHeight * u)
         .fill({
-          color: p.scene.steel[0][index],
+          color: tokens.scene.steel[0][index],
           alpha: materialTokens.highlight.alpha,
         })
         .rect(
@@ -1597,23 +1544,23 @@ export class KitchenScene {
           counterWidth,
           stationTokens.frontHeight * u,
         )
-        .fill(p.scene.steel[0][index])
+        .fill(tokens.scene.steel[0][index])
         .rect(left, counterY + 3 * u, counterWidth, 0.7 * u)
-        .fill({ color: p.scene.steel[1][index], alpha: 0.65 })
+        .fill({ color: tokens.scene.steel[1][index], alpha: 0.65 })
         .rect(
           left,
           counterY + (stationTokens.topHeight + stationTokens.frontHeight) * u,
           counterWidth,
           1.5 * u,
         )
-        .fill(p.scene.steel[2][index])
+        .fill(tokens.scene.steel[2][index])
         .rect(left + 2 * u, counterY + 10.5 * u, 2 * u, 3 * u)
-        .fill(p.scene.steel[2][index])
+        .fill(tokens.scene.steel[2][index])
         .rect(left + counterWidth - 4 * u, counterY + 10.5 * u, 2 * u, 3 * u)
-        .fill(p.scene.steel[2][index]);
+        .fill(tokens.scene.steel[2][index]);
       this.stationRebuilds++;
     }
-    const idlePose = assignedIdlePose(state, agent.id, this.idlePoses),
+    const idlePose = this.idlePoses.assign(agent),
       wallNow = Date.now(),
       elapsed =
         state === "blocked"
@@ -1622,24 +1569,19 @@ export class KitchenScene {
       elapsedText = state === "blocked" ? formatElapsed(elapsed) : "",
       selected = snapshot.selectedId === agent.id,
       focused = this.focusedId === agent.id,
-      blockedStage =
-        elapsed >= snapshot.settings.escalationVignetteMs
-          ? 2
-          : elapsed >= snapshot.settings.escalationFastMs
-            ? 1
-            : 0,
-      prepSample = samplePrepPose(motion.cook ? now : 0, agent.progress),
+      blockedStage = escalationStage(elapsed, snapshot.settings),
+      prepSample = samplePrepPose(animate ? now : 0, agent.progress),
       doneElapsed = Math.max(0, wallNow - Date.parse(agent.stateEnteredAt)),
       doneFlourish =
-        motion.cook &&
+        animate &&
         state === "done" &&
         doneElapsed < tokens.scene.cook.done.flourishMs,
       animationFrame =
-        motion.idle && idlePose
+        animate && idlePose
           ? idleAnimationFrame(idlePose, now)
-          : motion.cook && state === "working"
+          : animate && state === "working"
             ? prepSample.prepStep
-            : motion.cook && state === "blocked"
+            : animate && state === "blocked"
               ? Math.floor(
                   now / tokens.scene.cook.blocked.frameMs[blockedStage ? 1 : 0],
                 )
@@ -1652,41 +1594,8 @@ export class KitchenScene {
           : 1000,
       progress =
         agent.progress === null ? "null" : Math.round(agent.progress * 1000),
-      nameFontSize = Math.max(9, 2.1 * u),
-      statusFontSize = Math.max(8, 1.8 * u),
-      initialNameCharacters = Math.max(
-        tokens.scene.layout.stationNameMinCharacters,
-        Math.floor(
-          (rect.width - 2 * u) /
-            (nameFontSize * tokens.scene.layout.stationNameCharacterWidth),
-        ),
-      ),
-      maxNameWidth = rect.width - 2 * u;
-    name.style.fontSize = nameFontSize;
-    let nameCharacters = initialNameCharacters;
-    let identity = stationIdentityLabels(
-      agent,
-      state,
-      wallNow,
-      nameCharacters,
-      state === "blocked" ? placement : undefined,
-      colliding,
-    );
-    while (
-      nameCharacters > 1 &&
-      CanvasTextMetrics.measureText(identity.name, name.style).width >
-        maxNameWidth
-    )
-      identity = stationIdentityLabels(
-        agent,
-        state,
-        wallNow,
-        --nameCharacters,
-        state === "blocked" ? placement : undefined,
-        colliding,
-      );
-    const dataSignature = `${geometrySignature}:${identity.signature}:${identity.status}:${state}:${agent.stateKnown}:${idlePose ?? "none"}:${progress}:${elapsedText}:${selected}:${focused}:${passX}:${passY}:${this.reducedMotion}:${this.lastAtmosphere}`,
-      dynamicSignature = `${dataSignature}:${animationFrame}:${transitionFrame}`,
+      status = stationStatus(agent, wallNow, placement),
+      dynamicSignature = `${status}:${placement?.queueOrdinal}:${state}:${agent.stateKnown}:${idlePose ?? "none"}:${progress}:${elapsedText}:${selected}:${focused}:${passX}:${passY}:${this.reducedMotion}:${this.lastAtmosphere}:${animationFrame}:${transitionFrame}`,
       exitComplete =
         state !== "blocked" &&
         transition?.from === "blocked" &&
@@ -1694,45 +1603,36 @@ export class KitchenScene {
     if (exitComplete) this.retainedBlocked.delete(agent.id);
     if (view.dynamicSignature === dynamicSignature) return;
     view.dynamicSignature = dynamicSignature;
-    if (view.dataSignature !== dataSignature) {
-      view.dataSignature = dataSignature;
-      this.stationRebuilds++;
-    }
     g.clear();
     selection.clear();
     view.selectionCornerSize = null;
-    const homeTicket = stationTicketGeometry(state, u),
-      ticketColor =
-        state === "done"
-          ? p.scene.ticketDone
-          : state === "blocked"
-            ? p.semantic.blocked
-            : p.scene.ticket;
-    if (homeTicket) {
+    if (state === "working" || state === "done") {
+      const ticketColor =
+        state === "done" ? tokens.scene.ticketDone : tokens.scene.ticket;
       const {
         x: ticketX,
         y: ticketY,
         width: ticketWidth,
         height: ticketHeight,
-      } = homeTicket;
+      } = stationTicketGeometry(u);
       g.rect(ticketX, ticketY, ticketWidth, ticketHeight)
         .fill(ticketColor)
         .rect(ticketX + u, ticketY + 1.5 * u, ticketWidth - 2 * u, 0.7 * u)
-        .fill(homeTicket.blocked ? p.scene.ticket : p.scene.shadow)
+        .fill(tokens.scene.shadow)
         .rect(ticketX + u, ticketY + 3.5 * u, ticketWidth - 2 * u, 0.7 * u)
-        .fill(homeTicket.blocked ? p.scene.ticket : p.scene.shadow);
+        .fill(tokens.scene.shadow);
       if (state === "working")
         g.rect(
           ticketX,
           ticketY + 8 * u,
           ticketWidth * Math.max(0, Math.min(1, agent.progress ?? 0)),
           u,
-        ).fill(p.semantic.done);
+        ).fill(tokens.semantic.done);
       if (state === "done")
         g.moveTo(ticketX + u, ticketY + 4.5 * u)
           .lineTo(ticketX + 3 * u, ticketY + 6.5 * u)
           .lineTo(ticketX + 6 * u, ticketY + 1.5 * u)
-          .stroke({ color: p.semantic.done, width: Math.max(1, u) });
+          .stroke({ color: tokens.semantic.done, width: Math.max(1, u) });
     }
     if (state === "blocked")
       g.rect(
@@ -1740,9 +1640,9 @@ export class KitchenScene {
         counterY,
         Math.max(20 * u, rect.width - 6 * u),
         9 * u,
-      ).stroke({ color: p.semantic.blocked, width: Math.max(1, u * 0.5) });
+      ).stroke({ color: tokens.semantic.blocked, width: Math.max(1, u * 0.5) });
     const bob =
-        motion.cook && state === "blocked"
+        animate && state === "blocked"
           ? Math.sin(
               (now +
                 (sceneIdentityHash(agent.id) %
@@ -1754,13 +1654,13 @@ export class KitchenScene {
           : 0,
       accent = tokens.accents[agent.accentIndex]!,
       poseColors = {
-        coat: p.scene.coat[index],
-        skin: p.scene.skin,
-        ink: p.scene.ink,
+        coat: tokens.scene.coat[index],
+        skin: tokens.scene.skin,
+        ink: tokens.scene.ink,
         accent,
-        wood: p.scene.wood[index],
-        boot: p.scene.boot,
-        chair: p.scene.chair,
+        wood: tokens.scene.wood[index],
+        boot: tokens.scene.boot,
+        chair: tokens.scene.chair,
       };
     this.stationVisuals[agent.id] = {
       accent,
@@ -1768,7 +1668,7 @@ export class KitchenScene {
       prepStep: state === "working" ? prepSample.prepStep : null,
     };
     if (idlePose) {
-      const sample = motion.idle
+      const sample = animate
         ? sampleIdlePose(idlePose, now)
         : reducedIdlePoseSample(idlePose);
       drawIdlePose(g, idlePose, sample, cookX, cookY, u, poseColors);
@@ -1780,8 +1680,8 @@ export class KitchenScene {
       const flicker = prepSample.prepStep,
         potX = rect.width / 2 + 5 * u,
         [glowWidth, glowHeight, glowY, glowAlpha] =
-          p.scene.atmosphere.working.contactGlow[index],
-        dimFrame = p.scene.atmosphere.working.contactGlowDimFrame;
+          tokens.scene.atmosphere.working.contactGlow[index],
+        dimFrame = tokens.scene.atmosphere.working.contactGlowDimFrame;
       if (
         this.lastAtmosphere &&
         (snapshot.mode === "live" || snapshot.mode === "demo")
@@ -1792,77 +1692,84 @@ export class KitchenScene {
           glowWidth * u,
           glowHeight * u,
         ).fill({
-          color: p.scene.atmosphere.pass.light[index],
+          color: tokens.scene.atmosphere.pass.light[index],
           alpha: glowAlpha * (flicker ? 1 : dimFrame),
         });
       g.rect(potX - 5 * u, counterY - 4 * u, 10 * u, 4 * u)
-        .fill(p.scene.ink)
+        .fill(tokens.scene.ink)
         .rect(potX - 4 * u, counterY - 5 * u, 8 * u, u)
-        .fill(p.scene.steel[2][index])
+        .fill(tokens.scene.steel[2][index])
         .rect(potX + 5 * u, counterY - 3 * u, 3 * u, u)
-        .fill(p.scene.steel[2][index])
+        .fill(tokens.scene.steel[2][index])
         .rect(potX - 3 * u, counterY, 2 * u, u)
-        .fill(flicker ? p.semantic.flameHighDark : p.semantic.flameDark)
+        .fill(
+          flicker ? tokens.semantic.flameHighDark : tokens.semantic.flameDark,
+        )
         .rect(potX + u, counterY, 2 * u, u)
-        .fill(flicker ? p.semantic.flameDark : p.semantic.flameHighDark);
+        .fill(
+          flicker ? tokens.semantic.flameDark : tokens.semantic.flameHighDark,
+        );
     }
+    // Match each cook at the pass to the stub left at the station.
+    view.ticket.visible = view.stub.visible = timer.visible = false;
     if (state === "blocked" && placement) {
-      const ticket = placement.ticket,
-        timerChip = placement.timer,
-        ticketX = ticket.x - rect.x,
-        ticketY = ticket.y - rect.y,
-        timerX = timerChip.x - rect.x,
-        timerY = timerChip.y - rect.y;
-      g.rect(ticketX, ticketY, ticket.width, ticket.height)
-        .fill(p.semantic.blocked)
-        .rect(
-          ticketX + 0.8 * u,
-          ticketY + 1.4 * u,
-          ticket.width - 1.6 * u,
-          0.7 * u,
-        )
-        .fill(p.scene.ticket)
-        .rect(
-          ticketX + 0.8 * u,
-          ticketY + 3 * u,
-          ticket.width - 1.6 * u,
-          0.7 * u,
-        )
-        .fill(p.scene.ticket);
-      g.rect(timerX, timerY, timerChip.width, timerChip.height).fill(
-        p.scene.blockedChip,
+      const local = ({ x, y, width, height }: Rect) => ({
+        x: x - rect.x,
+        y: y - rect.y,
+        width,
+        height,
+      });
+      const ordinal = String(placement.queueOrdinal);
+      drawBadge(
+        g,
+        view.ticket,
+        local(placement.ticket),
+        ordinal,
+        tokens.semantic.blocked,
       );
-      timer.text = elapsedText;
-      timer.style.fill = p.semantic.blockedText;
-      timer.style.fontSize = Math.max(8, 1.6 * u);
-      timer.position.set(timerX + timerChip.width / 2, timerY + 0.6 * u);
-      timer.visible = true;
-    } else timer.visible = false;
+      if (placement.kind === "pass")
+        drawBadge(
+          g,
+          view.stub,
+          stationTicketGeometry(u),
+          ordinal,
+          tokens.semantic.blocked,
+        );
+      drawBadge(
+        g,
+        timer,
+        local(placement.timer),
+        elapsedText,
+        tokens.scene.blockedChip,
+      );
+    }
     if (state === "done") {
       const plate = donePlateGeometry(rect.width, u, counterY),
-        emphasis = index === 1 ? p.semantic.tungstenDark : p.semantic.tungsten;
+        emphasis =
+          index === 1 ? tokens.semantic.tungstenDark : tokens.semantic.tungsten;
       if (doneFlourish)
         for (const ray of plate.rays)
           g.rect(ray.x, ray.y, ray.width, ray.height).fill(emphasis);
       g.ellipse(plate.center.x, plate.center.y, plate.radius.x, plate.radius.y)
-        .fill(p.scene.ticket)
+        .fill(tokens.scene.ticket)
         .ellipse(
           plate.center.x,
           plate.center.y,
           plate.radius.x - u,
           Math.max(u, plate.radius.y - u),
         )
-        .fill({ color: p.semantic.done, alpha: 0.22 })
+        .fill({ color: tokens.semantic.done, alpha: 0.22 })
         .ellipse(
           plate.center.x,
           plate.center.y,
           plate.radius.x - u,
           Math.max(u, plate.radius.y - u),
         )
-        .stroke({ color: p.semantic.done, width: Math.max(1, u) });
+        .stroke({ color: tokens.semantic.done, width: Math.max(1, u) });
     }
     if (selected || focused) {
-      const color = index === 1 ? p.semantic.flameHighDark : p.scene.ink,
+      const color =
+          index === 1 ? tokens.semantic.flameHighDark : tokens.scene.ink,
         strokeWidth = Math.max(1, u),
         inset = strokeWidth,
         w = Math.max(
@@ -1870,7 +1777,11 @@ export class KitchenScene {
           Math.min(rect.width - strokeWidth * 2, rect.width - 2 * u),
         ),
         h = Math.max(0, Math.min(rect.height - strokeWidth * 2, 47 * u)),
-        size = Math.min(p.scene.layout.selectionCornerSize * u, w / 2, h / 2);
+        size = Math.min(
+          tokens.scene.layout.selectionCornerSize * u,
+          w / 2,
+          h / 2,
+        );
       view.selectionCornerSize = size;
       selection
         .moveTo(inset, inset + size)
@@ -1887,184 +1798,155 @@ export class KitchenScene {
         .lineTo(inset + w, inset + h - size)
         .stroke({ color, width: strokeWidth });
     }
-    const colors = p.scene.stationState;
-    name.text = identity.name;
-    name.style.fill = p.scene.stationName[index];
+    const colors = tokens.scene.stationState;
+    name.style.fill = tokens.scene.stationName[index];
     name.position.set(rect.width / 2, 32 * u);
-    label.text =
-      agent.stateKnown === false ? "UNKNOWN · PREP" : identity.status;
+    label.text = status;
     label.style.fill = colors[state][index];
-    label.style.fontSize = statusFontSize;
+    label.style.fontSize = Math.max(8, 1.8 * u);
     label.style.wordWrap = true;
     label.style.breakWords = false;
     label.style.wordWrapWidth = Math.max(0, rect.width - 2 * u);
-    label.position.set(
-      rect.width / 2,
-      Math.max(37 * u, name.y + name.height + Math.max(1, u)),
+    label.position.set(rect.width / 2, name.y + name.height + Math.max(1, u));
+    // Leave room for the toque on the cook in the next row.
+    const labelOverflow = Math.max(
+      0,
+      label.y + label.height + 7 * u - rect.height,
     );
-    const labelOverflow = Math.max(0, label.y + label.height - rect.height);
     name.y -= labelOverflow;
     label.y -= labelOverflow;
     node.alpha = 1;
   }
-  private tick(deltaMs: number) {
-    this.lastDrawCalls = this.currentDrawCalls;
-    this.currentDrawCalls = 0;
-    const now = performance.now();
-    this.bell.tick(Date.now());
+  private updateEffects(now: number) {
+    if (now - this.lastVisualUpdate < MOTION_INTERVAL_MS) return;
     const snapshot = this.store.snapshot();
-    if (snapshot.mode === "disconnected") return;
-    if (this.view === "freezer") return;
-    const visualInterval = 125;
-    if (now - this.lastVisualUpdate >= visualInterval) {
-      const visualDelta = this.lastVisualUpdate
-        ? now - this.lastVisualUpdate
-        : deltaMs;
-      this.lastVisualUpdate = now;
-      this.store.reconcileRendered();
-      const motion = sceneMotionPolicy(this.reducedMotion);
-      if (motion.steam && this.atmosphereHasWork(snapshot)) {
-        for (const agent of snapshot.visibleAgents.values()) {
-          if (agent.targetState === "working") {
-            const lastSteam = this.lastSteam.get(agent.id) ?? 0;
-            if (now - lastSteam < prepFrameInterval(agent.progress)) continue;
-            const rect = this.layout.stations.find(
-              (item) => item.id === agent.id,
-            );
-            if (rect) {
-              const [steamX, steamY] =
-                getTheme().palette.scene.atmosphere.working.steamAnchor;
-              this.particles.acquire(
-                rect.x +
-                  rect.width / 2 +
-                  steamX * this.layout.unit * rect.scale,
-                rect.y + steamY * this.layout.unit * rect.scale,
-              );
-              this.lastSteam.set(agent.id, now);
-            }
-          }
-        }
-        for (const id of this.lastSteam.keys())
-          if (!snapshot.visibleAgents.has(id)) this.lastSteam.delete(id);
-        this.particles.update(visualDelta);
-      } else {
-        this.lastSteam.clear();
-        this.particles.releaseAll();
+    const visualDelta = this.lastVisualUpdate ? now - this.lastVisualUpdate : 0;
+    this.lastVisualUpdate = now;
+    const animate = !this.reducedMotion;
+    if (animate && this.atmosphereHasWork(snapshot)) {
+      for (const rect of this.layout.stations) {
+        const agent = snapshot.visibleAgents.get(rect.id);
+        if (agent?.state !== "working") continue;
+        const lastSteam = this.lastSteam.get(agent.id) ?? 0;
+        if (now - lastSteam < prepFrameInterval(agent.progress)) continue;
+        const [steamX, steamY] = tokens.scene.atmosphere.working.steamAnchor;
+        this.particles.acquire(
+          rect.x + rect.width / 2 + steamX * this.layout.unit * rect.scale,
+          rect.y + steamY * this.layout.unit * rect.scale,
+        );
+        this.lastSteam.set(agent.id, now);
       }
-      this.drawParticles();
-      this.drawStations(now);
-      this.drawEscalation(now);
-      if (motion.busser) this.drawBusserSweeps(now);
-      this.invalidate();
+      for (const id of this.lastSteam.keys())
+        if (!snapshot.visibleAgents.has(id)) this.lastSteam.delete(id);
+      this.particles.update(visualDelta);
+    } else {
+      this.lastSteam.clear();
+      this.particles.releaseAll();
     }
+    this.drawParticles();
+    if (animate) this.drawBusserSweeps(now);
   }
   private onStoreEvent(event: StoreEvent) {
-    if (event.type === "clear") {
+    if (event.type === "state") {
       if (
-        shouldReconcileBusserClear(
-          new Set(this.busserSweeps.ids()),
-          event.agentId,
-        )
+        event.from &&
+        !this.reducedMotion &&
+        !document.hidden &&
+        this.view === "kitchen" &&
+        this.layout?.visibleIds.includes(event.agentId)
       )
-        this.reconcile();
+        this.transitions.begin(
+          event.agentId,
+          event.from,
+          event.to,
+          performance.now(),
+        );
       return;
     }
-    if (event.type !== "busser" || !this.layout) return;
-    if (!sceneMotionPolicy(this.reducedMotion).busser) {
-      this.reconcile();
+    if (
+      event.type !== "cleared" ||
+      this.reducedMotion ||
+      document.hidden ||
+      this.view !== "kitchen" ||
+      !this.layout
+    )
       return;
+    const startedAt = performance.now();
+    for (const rect of this.layout.stations) {
+      if (!event.agentIds.includes(rect.id)) continue;
+      this.finishSweep(rect.id);
+      this.busserSweeps.set(rect.id, {
+        rect,
+        startedAt,
+        graphic: this.busserLayer.addChild(new Graphics()),
+      });
     }
-    const rect = this.layout.stations.find(
-      (station) => station.id === event.agentId,
-    );
-    if (!rect) return;
-    this.busserSweeps.start(event.agentId, rect, performance.now());
-    const prior = this.busserGraphics.get(event.agentId);
-    if (prior) {
-      this.busserLayer.removeChild(prior);
-      prior.destroy();
-    }
-    const graphic = new Graphics();
-    this.busserGraphics.set(event.agentId, graphic);
-    this.busserLayer.addChild(graphic);
     this.invalidate();
   }
+  private finishSweep(id: string) {
+    this.busserSweeps.get(id)?.graphic.destroy();
+    this.busserSweeps.delete(id);
+  }
+  private finishSweeps() {
+    for (const id of this.busserSweeps.keys()) this.finishSweep(id);
+  }
   private drawBusserSweeps(now: number) {
-    const p = getTheme().palette,
-      index = paletteIndex(this.resolvedTheme()),
+    const index = paletteIndex(this.resolvedTheme()),
       u = this.layout.unit;
-    for (const id of this.busserSweeps.ids()) {
-      const sample = this.busserSweeps.sample(id, now),
-        graphic = this.busserGraphics.get(id);
-      if (sample && graphic) {
+    for (const [id, { rect, startedAt, graphic }] of this.busserSweeps) {
+      const sample = busserSweepSample(rect, startedAt, now);
+      if (sample) {
         graphic
           .clear()
           .roundRect(sample.x - 5 * u, sample.y - 1.5 * u, 10 * u, 3 * u, u)
-          .fill(p.scene.ticket)
+          .fill(tokens.scene.ticket)
           .rect(sample.x - 4 * u, sample.y + 1.5 * u, 8 * u, u)
-          .fill(p.scene.steel[2][index])
+          .fill(tokens.scene.steel[2][index])
           .rect(sample.x - 3 * u, sample.y + 2.5 * u, u, 2 * u)
-          .fill(p.scene.chalk[index])
+          .fill(tokens.scene.chalk[index])
           .rect(sample.x - u, sample.y + 2.5 * u, u, 2 * u)
-          .fill(p.scene.chalk[index])
+          .fill(tokens.scene.chalk[index])
           .rect(sample.x + u, sample.y + 2.5 * u, u, 2 * u)
-          .fill(p.scene.chalk[index])
+          .fill(tokens.scene.chalk[index])
           .rect(sample.x + 3 * u, sample.y + 2.5 * u, u, 2 * u)
-          .fill(p.scene.chalk[index]);
+          .fill(tokens.scene.chalk[index]);
         graphic.alpha = sample.alpha;
         continue;
       }
-      if (graphic) {
-        this.busserLayer.removeChild(graphic);
-        graphic.destroy();
-        this.busserGraphics.delete(id);
-      }
-      const view = this.stationViews.get(id),
-        liveAgentIds = new Set(this.store.snapshot().visibleAgents.keys());
-      if (view && shouldDisposeRetainedStation(liveAgentIds, id))
+      this.finishSweep(id);
+      const view = this.stationViews.get(id);
+      if (view && !this.store.snapshot().visibleAgents.has(id))
         this.disposeStation(id, view);
     }
   }
   private disposeStation(id: string, view: StationView) {
     this.stationViews.delete(id);
-    this.stationNodes.delete(id);
     delete this.stationVisuals[id];
     this.stationLayer.removeChild(view.node);
     view.node.destroy(true);
     this.stationDisposals++;
   }
   private drawEscalation(now: number) {
-    const settings = this.store.snapshot().settings,
-      blocked = [...this.store.snapshot().agents.values()].filter(
-        (agent) => agent.targetState === "blocked",
-      ),
-      elapsed = blocked.length
-        ? Math.max(
-            ...blocked.map((agent) =>
-              Math.max(0, Date.now() - Date.parse(agent.stateEnteredAt)),
-            ),
-          )
-        : 0,
-      stage =
-        elapsed >= settings.escalationVignetteMs
-          ? 2
-          : elapsed >= settings.escalationFastMs
-            ? 1
-            : 0,
-      motion = sceneMotionPolicy(this.reducedMotion),
-      pulseFrame =
-        motion.escalation && blocked.length ? Math.floor(now / 125) : 0,
-      signature = `${blocked.length}:${stage}:${pulseFrame}:${this.reducedMotion}:${this.resolvedTheme()}:${this.layout.unit}:${this.app.renderer.width}:${this.app.renderer.height}`;
-    this.escalationBlockedAgents = blocked.length;
+    const { settings, blocked, blockedElsewhere, oldestBlockedAt } =
+        this.store.snapshot(),
+      count = blocked.length + blockedElsewhere,
+      elapsed =
+        oldestBlockedAt === null
+          ? 0
+          : Math.max(0, Date.now() - oldestBlockedAt),
+      stage = escalationStage(elapsed, settings),
+      animate = !this.reducedMotion,
+      pulseFrame = animate && count ? Math.floor(now / 125) : 0,
+      signature = `${count}:${stage}:${pulseFrame}:${this.reducedMotion}:${this.resolvedTheme()}:${this.layout.unit}:${this.app.screen.width}:${this.app.screen.height}`;
+    this.escalationBlockedAgents = count;
     if (signature === this.escalationSignature) return;
     this.escalationSignature = signature;
-    const p = getTheme().palette,
-      g = this.escalationGraphic,
+    const g = this.escalationGraphic,
       bell = passBellGeometry(this.layout).center;
     g.clear();
-    if (blocked.length) {
+    if (count) {
       const period = tokens.scene.cook.blocked.visualBellMs[stage >= 1 ? 1 : 0];
-      if (!motion.escalation || now % period < period / 2)
+      if (!animate || now % period < period / 2)
         for (const radius of stage >= 1 ? [3.5, 5.5, 7.5] : [3.5, 5.5])
           g.arc(
             bell.x,
@@ -2073,43 +1955,42 @@ export class KitchenScene {
             -Math.PI * 0.85,
             -Math.PI * 0.15,
           ).stroke({
-            color: p.semantic.blocked,
+            color: tokens.semantic.blocked,
             width: Math.max(1, this.layout.unit),
           });
     }
     if (stage >= 1)
       g.circle(bell.x, bell.y, 10 * this.layout.unit).fill({
-        color: p.semantic.blocked,
+        color: tokens.semantic.blocked,
         alpha: 0.12,
       });
     if (stage === 2) {
-      const pulse = motion.escalation ? 0.2 + Math.sin(now / 400) * 0.06 : 0.2,
-        width = this.app.renderer.width,
-        height = this.app.renderer.height,
+      const pulse = animate ? 0.2 + Math.sin(now / 400) * 0.06 : 0.2,
+        width = this.app.screen.width,
+        height = this.app.screen.height,
         edge = Math.max(12 * this.layout.unit, Math.min(width, height) * 0.12);
       g.rect(0, 0, width, edge)
-        .fill({ color: p.semantic.blocked, alpha: pulse })
+        .fill({ color: tokens.semantic.blocked, alpha: pulse })
         .rect(0, height - edge, width, edge)
-        .fill({ color: p.semantic.blocked, alpha: pulse })
+        .fill({ color: tokens.semantic.blocked, alpha: pulse })
         .rect(0, edge, edge, height - edge * 2)
-        .fill({ color: p.semantic.blocked, alpha: pulse })
+        .fill({ color: tokens.semantic.blocked, alpha: pulse })
         .rect(width - edge, edge, edge, height - edge * 2)
-        .fill({ color: p.semantic.blocked, alpha: pulse });
+        .fill({ color: tokens.semantic.blocked, alpha: pulse });
     }
   }
   private drawParticles() {
-    const p = getTheme().palette;
-    for (let i = 0; i < this.steamNodes.length; i++) {
-      const dot = this.steamNodes[i],
-        particle = this.particles.particles[i];
-      dot.clear();
+    const steam = this.particleLayer.clear();
+    for (const particle of this.particles.particles) {
       if (particle.active)
-        dot.circle(particle.x, particle.y, Math.max(1, this.layout.unit)).fill({
-          color: p.scene.cloud,
-          alpha:
-            Math.max(0, 1 - particle.age / particle.life) *
-            p.scene.atmosphere.working.steamAlpha,
-        });
+        steam
+          .circle(particle.x, particle.y, Math.max(1, this.layout.unit))
+          .fill({
+            color: tokens.scene.cloud,
+            alpha:
+              Math.max(0, 1 - particle.age / particle.life) *
+              tokens.scene.atmosphere.working.steamAlpha,
+          });
     }
   }
   private atmosphereHasWork(snapshot = this.store.snapshot()) {
@@ -2117,8 +1998,8 @@ export class KitchenScene {
       this.view === "kitchen" &&
       snapshot.settings.atmosphere &&
       (snapshot.mode === "live" || snapshot.mode === "demo") &&
-      [...snapshot.visibleAgents.values()].some(
-        (agent) => agent.targetState === "working",
+      this.layout?.visibleIds.some(
+        (id) => snapshot.visibleAgents.get(id)?.state === "working",
       )
     );
   }
@@ -2129,28 +2010,28 @@ export class KitchenScene {
     if (reduced) {
       this.particles.releaseAll();
       this.transitions.reconcile();
-      this.busserSweeps.clear();
-      for (const graphic of this.busserGraphics.values()) {
-        this.busserLayer.removeChild(graphic);
-        graphic.destroy();
-      }
-      this.busserGraphics.clear();
+      this.finishSweeps();
       this.drawParticles();
     }
     for (const view of this.stationViews.values()) view.dynamicSignature = "";
     this.escalationSignature = "";
     this.reconcile(true);
-    this.drawEscalation(performance.now());
-    this.invalidate();
   }
   private onVisibility() {
     if (document.hidden) this.suspend();
     else this.reconcile(true);
   }
-  private invalidate() {
+  private layoutChanged() {
+    // Keep labels, keyboard focus and hit areas on the same layout. Progress
+    // samples can wait for the next frame and share one station update.
+    this.drawStations(performance.now());
+    this.invalidate("render");
+  }
+  private invalidate(next: "stations" | "render" = "stations") {
+    if (!this.canRun()) return;
     this.clearWakeTimer();
-    this.dirty = true;
-    if (this.canRun()) this.ticker.start();
+    this.pending = next;
+    this.frame ??= requestAnimationFrame(this.renderFrame);
   }
   private canRun() {
     return (
@@ -2159,9 +2040,13 @@ export class KitchenScene {
       this.store.snapshot().mode !== "disconnected"
     );
   }
-  private hasContinuousMotion(
-    agents = [...this.store.snapshot().visibleAgents.values()],
-  ) {
+  private pageAgents() {
+    const agents = this.store.snapshot().visibleAgents;
+    return (this.layout?.visibleIds ?? [])
+      .map((id) => agents.get(id))
+      .filter((agent) => agent !== undefined);
+  }
+  private hasContinuousMotion(agents = this.pageAgents()) {
     const now = Date.now();
     return sceneContinuousMotion(this.reducedMotion, agents, {
       transitions: this.transitions.activeCount(),
@@ -2169,34 +2054,29 @@ export class KitchenScene {
       busserSweeps: this.busserSweeps.size,
       doneFlourish: agents.some(
         (agent) =>
-          agent.targetState === "done" &&
+          agent.state === "done" &&
           now - Date.parse(agent.stateEnteredAt) <
             tokens.scene.cook.done.flourishMs,
       ),
     });
   }
-  private settleDemand() {
-    if (!this.canRun()) {
-      this.suspend();
-      return;
-    }
-    const agents = [...this.store.snapshot().visibleAgents.values()];
-    if (this.view === "kitchen" && this.hasContinuousMotion(agents)) {
-      this.clearWakeTimer();
-      return;
-    }
-    this.ticker.stop();
-    this.clearWakeTimer();
+  private waitForMotion() {
     if (this.view !== "kitchen") return;
-    const delay = sceneDiscreteWakeDelay(
-      this.reducedMotion,
-      agents,
-      agents.some(
-        (agent) =>
-          agent.targetState === "idle" &&
-          idlePoseIsAnimated(this.idlePoses.get(agent.id) ?? "lean"),
-      ),
-    );
+    const agents = this.pageAgents();
+    const delay = this.hasContinuousMotion(agents)
+      ? Math.max(
+          0,
+          this.lastVisualUpdate + MOTION_INTERVAL_MS - performance.now(),
+        )
+      : sceneDiscreteWakeDelay(
+          this.reducedMotion,
+          this.store.snapshot().oldestBlockedAt !== null,
+          agents.some(
+            (agent) =>
+              agent.state === "idle" &&
+              idlePoseIsAnimated(this.idlePoses.get(agent.id) ?? "lean"),
+          ),
+        );
     if (delay !== null)
       this.wakeTimer = window.setTimeout(() => {
         this.wakeTimer = null;
@@ -2209,30 +2089,21 @@ export class KitchenScene {
     this.wakeTimer = null;
   }
   private suspend() {
+    this.finishSweeps();
     this.clearWakeTimer();
-    this.ticker.stop();
+    if (this.frame !== null) cancelAnimationFrame(this.frame);
+    this.frame = null;
   }
   private instrumentDrawCalls() {
-    const renderer = this.app.renderer as typeof this.app.renderer & {
-        gl: {
-          drawElements: (
-            mode: number,
-            count: number,
-            type: number,
-            offset: number,
-          ) => void;
-          drawArrays: (mode: number, first: number, count: number) => void;
-        };
-      },
-      gl = renderer.gl,
+    const gl = this.app.renderer.gl,
       drawElements = gl.drawElements.bind(gl),
       drawArrays = gl.drawArrays.bind(gl);
     gl.drawElements = (...args) => {
-      this.currentDrawCalls++;
+      this.drawCalls++;
       drawElements(...args);
     };
     gl.drawArrays = (...args) => {
-      this.currentDrawCalls++;
+      this.drawCalls++;
       drawArrays(...args);
     };
   }
@@ -2311,12 +2182,36 @@ function drawFrozenCook(
       .lineTo(x - eye.size * u, y + eye.y1 * u)
       .stroke({ color: colors.ink, width: Math.max(1, u * eye.width) });
   }
-  const bounds = g.getLocalBounds();
-  return { width: bounds.width, height: bounds.height };
+  const { x, y, width, height } = g.getLocalBounds();
+  return { x, y, width, height };
+}
+function drawBadge(
+  g: Graphics,
+  label: Text,
+  box: Rect,
+  value: string,
+  color: string,
+) {
+  const { x, y, width, height } = box;
+  g.rect(x, y, width, height).fill(color);
+  label.text = value;
+  label.style.fontSize = Math.max(8, Math.round(height * 0.8));
+  const bounds = label.getLocalBounds();
+  label.scale.set(
+    Math.min(1, (width - 2) / bounds.width, height / bounds.height),
+  );
+  label.position.set(Math.round(x + width / 2), Math.round(y + height / 2));
+  label.visible = true;
 }
 function formatElapsed(elapsed: number) {
   const seconds = Math.floor(elapsed / 1000),
     minutes = Math.floor(seconds / 60);
+  if (minutes >= 60)
+    return (
+      String(Math.floor(minutes / 60)) +
+      "h" +
+      String(minutes % 60).padStart(2, "0")
+    );
   return `${minutes}:${String(seconds % 60).padStart(2, "0")}`;
 }
 function destroyChildren(container: Container) {

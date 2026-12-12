@@ -1,10 +1,13 @@
 // @vitest-environment jsdom
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, onTestFinished, expect, it, vi } from "vitest";
 import fixture from "../../../protocol/fixtures/snapshot.v1.json";
+import removed from "../../../protocol/fixtures/delta-remove.v1.json";
+import upsert from "../../../protocol/fixtures/delta-upsert.v1.json";
+import demo from "../../../protocol/fixtures/snapshot-demo-unsupported.v1.json";
+import { SharedBellAudio } from "../sound/bell";
 import type { AgentStateEvent } from "../../../protocol/generated/agent-state-event";
 import { AgentStore, type Scheduler } from "../state/store";
 import { AgentWebSocketClient, type SocketLike } from "../state/ws-client";
-import { OffscreenAttentionController } from "./offscreen-attention";
 import { StateAnnouncementController } from "./state-announcements";
 
 const initial = fixture as Extract<AgentStateEvent, { type: "snapshot" }>;
@@ -36,17 +39,10 @@ function setup() {
   );
   const store = new AgentStore(clock, { desktopNotifications: true });
   const announce = vi.fn();
-  const announcements = new StateAnnouncementController(
-    store,
-    announce,
-    clock,
-    (batch) => attention.deliver(batch),
-  );
-  const attention = new OffscreenAttentionController(
-    store,
-    announcements,
-    clock,
-  );
+  const ding = vi
+    .spyOn(SharedBellAudio.prototype, "ding")
+    .mockImplementation(() => {});
+  const announcements = new StateAnnouncementController(store, announce, clock);
   const socket: SocketLike = {
     readyState: 1,
     onopen: null,
@@ -73,12 +69,14 @@ function setup() {
   const cleanup = () => {
     clearInterval(heartbeat);
     client.stop();
-    attention.destroy();
     announcements.destroy();
     store.destroy();
   };
+  onTestFinished(cleanup);
+  const send = (event: unknown) =>
+    socket.onmessage?.({ data: JSON.stringify(event) });
   const change = (agents: typeof initial.agents) =>
-    socket.onmessage?.({ data: JSON.stringify({ ...initial, agents }) });
+    send({ ...initial, agents });
   const block = (
     agent = initial.agents[0]!,
     time = "2026-08-13T12:00:01Z",
@@ -92,11 +90,12 @@ function setup() {
     hidden = value;
     document.dispatchEvent(new Event("visibilitychange"));
   };
-  return { store, announce, change, block, hide, cleanup };
+  return { store, announce, change, block, hide, cleanup, socket, send, ding };
 }
 afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
   deliveries.mockClear();
   close.mockClear();
 });
@@ -134,7 +133,6 @@ it("coalesces hidden blocked transitions with existing state announcements", () 
   expect(ctx.announce).toHaveBeenCalledWith(
     expect.stringContaining("refactor-agent and review-agent"),
   );
-  ctx.cleanup();
 });
 
 it("does not notify for foreground blocked transitions when hidden mid-burst", () => {
@@ -156,7 +154,6 @@ it("does not notify for foreground blocked transitions when hidden mid-burst", (
   ctx.hide(true);
   vi.advanceTimersByTime(100);
   expect(deliveries).toHaveBeenCalledOnce();
-  ctx.cleanup();
 });
 
 it("omits fixture identities and locators from desktop notification title and body", () => {
@@ -176,7 +173,6 @@ it("omits fixture identities and locators from desktop notification title and bo
     for (const identity of [agent.name, agent.workspace, agent.paneId])
       expect(text).not.toContain(identity);
   expect(ctx.announce.mock.lastCall?.[0]).toContain(agents[0]!.name);
-  ctx.cleanup();
 });
 
 it("notifies once per blocked escalation without replaying delayed stages", () => {
@@ -190,12 +186,13 @@ it("notifies once per blocked escalation without replaying delayed stages", () =
   vi.advanceTimersByTime(60_000);
   vi.advanceTimersByTime(100);
   expect(deliveries).toHaveBeenCalledTimes(2);
-  expect(deliveries.mock.lastCall?.[1]).toContain("escalated");
+  expect(deliveries.mock.lastCall?.[1]).toContain(
+    "1 blocked agent needs attention (escalated)",
+  );
   vi.advanceTimersByTime(240_000);
   vi.advanceTimersByTime(100);
   expect(deliveries).toHaveBeenCalledTimes(3);
   expect(deliveries.mock.lastCall?.[1]).toContain("screen-edge escalation");
-  ctx.cleanup();
 });
 
 it("coalesces a late timer wakeup to the highest due escalation", () => {
@@ -209,7 +206,6 @@ it("coalesces a late timer wakeup to the highest due escalation", () => {
   vi.advanceTimersByTime(100);
   expect(deliveries).toHaveBeenCalledTimes(2);
   expect(deliveries.mock.lastCall?.[1]).toContain("screen-edge escalation");
-  ctx.cleanup();
 });
 
 it("baselines initial and recovered snapshots without replaying blocked notifications", () => {
@@ -222,7 +218,6 @@ it("baselines initial and recovered snapshots without replaying blocked notifica
   ctx.change([ctx.block(), initial.agents[1]!]);
   vi.advanceTimersByTime(100);
   expect(deliveries).not.toHaveBeenCalled();
-  ctx.cleanup();
 });
 
 it("recognizes new blocked episodes without notifying for repeated fixture updates", () => {
@@ -246,7 +241,6 @@ it("recognizes new blocked episodes without notifying for repeated fixture updat
   ]);
   vi.advanceTimersByTime(100);
   expect(deliveries).toHaveBeenCalledTimes(3);
-  ctx.cleanup();
 });
 
 it("delivers desktop-only new and same-state episodes without extra accessibility announcements", () => {
@@ -269,7 +263,6 @@ it("delivers desktop-only new and same-state episodes without extra accessibilit
   vi.advanceTimersByTime(100);
   expect(deliveries).toHaveBeenCalledTimes(2);
   expect(ctx.announce).not.toHaveBeenCalled();
-  ctx.cleanup();
 });
 
 it("cancels pending delivery on foregrounding, resolution, disabling and permission loss", () => {
@@ -311,5 +304,74 @@ it("cancels pending delivery on foregrounding, resolution, disabling and permiss
   ]);
   vi.advanceTimersByTime(100);
   expect(deliveries).not.toHaveBeenCalled();
-  ctx.cleanup();
+});
+
+it("rings once for a batch, skips missed reminders and cancels departed cooks without a renderer", () => {
+  const ctx = setup();
+  ctx.store.setSettings({
+    sound: true,
+    escalationFastMs: 100,
+    escalationVignetteMs: 500,
+  });
+  ctx.change(initial.agents);
+  const first = ctx.block(),
+    second = ctx.block(initial.agents[1]!);
+  ctx.change([first, second]);
+  ctx.change([first, second]);
+  vi.advanceTimersByTime(99);
+  expect(ctx.ding).toHaveBeenCalledOnce();
+  vi.advanceTimersByTime(1);
+  expect(ctx.ding).toHaveBeenCalledTimes(2);
+  ctx.send(removed);
+  ctx.send({ ...upsert, agent: { ...first, state: "ended" } });
+  vi.advanceTimersByTime(500);
+  expect(ctx.ding).toHaveBeenCalledTimes(2);
+  ctx.send({ ...demo, agents: [first] });
+  vi.advanceTimersByTime(500);
+  expect(ctx.ding).toHaveBeenCalledTimes(2);
+  ctx.change([first]);
+  expect(ctx.ding).toHaveBeenCalledTimes(3);
+  ctx.socket.onclose?.();
+  vi.advanceTimersByTime(1_000);
+  expect(ctx.ding).toHaveBeenCalledTimes(3);
+  ctx.socket.onopen?.();
+  ctx.change([first]);
+  expect(ctx.ding).toHaveBeenCalledTimes(4);
+  ctx.change([ctx.block(first, "2026-08-13T12:00:02Z")]);
+  expect(ctx.ding).toHaveBeenCalledTimes(5);
+  vi.setSystemTime(Date.now() + 600);
+  vi.advanceTimersByTime(100);
+  expect(ctx.ding).toHaveBeenCalledTimes(6);
+});
+
+it("never replays an existing wait when enabling the bell, switching tabs or editing its thresholds", () => {
+  const ctx = setup();
+  ctx.change([ctx.block()]);
+  vi.advanceTimersByTime(65_000);
+  ctx.store.setSettings({ sound: true });
+  ctx.hide(true);
+  ctx.store.setSettings({ escalationFastMs: 120_000 });
+  ctx.hide(false);
+  vi.advanceTimersByTime(54_999);
+  expect(ctx.ding).not.toHaveBeenCalled();
+  vi.advanceTimersByTime(1);
+  expect(ctx.ding).toHaveBeenCalledOnce();
+  ctx.store.setSettings({ sound: false });
+  vi.advanceTimersByTime(200_000);
+  expect(ctx.ding).toHaveBeenCalledOnce();
+});
+
+it("keeps no reminder work for removed cooks under churn", () => {
+  const ctx = setup();
+  ctx.change([]);
+  ctx.store.setSettings({ sound: true });
+  const baseline = vi.getTimerCount();
+  for (let i = 0; i < 300; i++) {
+    const id = String(i);
+    ctx.send({ ...upsert, agent: { ...ctx.block(), id } });
+    ctx.send({ ...removed, agentId: id });
+  }
+  vi.advanceTimersByTime(300_000);
+  expect(ctx.ding).toHaveBeenCalledTimes(300);
+  expect(vi.getTimerCount()).toBe(baseline);
 });

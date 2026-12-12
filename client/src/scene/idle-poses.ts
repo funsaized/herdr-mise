@@ -1,4 +1,5 @@
 import type { Graphics } from "pixi.js";
+import type { ObservedAgent } from "../state/store";
 import { tokens } from "../theme/tokens";
 
 export const IDLE_POSES = [
@@ -25,35 +26,33 @@ export interface IdlePoseSample {
   zs: IdleParticleSample[];
 }
 
-/** Session-local idle-rank assignment, intentionally preserving roster discovery order. */
+// Rotate on first sight, keeping each pose until its terminal leaves Herdr.
 export class IdlePoseAssignments {
   private readonly poses = new Map<string, IdlePose>();
-  private readonly offset: number;
+  private next: number;
 
   constructor(random: () => number = Math.random) {
-    this.offset = Math.floor(random() * IDLE_POSES.length);
+    this.next = Math.floor(random() * IDLE_POSES.length);
   }
 
-  for(agentId: string): IdlePose {
-    const existing = this.poses.get(agentId);
+  assign({ id, state }: Pick<ObservedAgent, "id" | "state">) {
+    if (state !== "idle") return null;
+    const existing = this.poses.get(id);
     if (existing) return existing;
-    const pose =
-      IDLE_POSES[(this.offset + this.poses.size) % IDLE_POSES.length]!;
-    this.poses.set(agentId, pose);
+    const pose = IDLE_POSES[this.next]!;
+    this.next = (this.next + 1) % IDLE_POSES.length;
+    this.poses.set(id, pose);
     return pose;
+  }
+
+  retain(agents: ReadonlyMap<string, unknown>) {
+    for (const id of this.poses.keys())
+      if (!agents.has(id)) this.poses.delete(id);
   }
 
   get(agentId: string) {
     return this.poses.get(agentId);
   }
-}
-
-export function assignedIdlePose(
-  state: "idle" | "working" | "blocked" | "done" | "ended",
-  agentId: string,
-  assignments: IdlePoseAssignments,
-) {
-  return state === "idle" ? assignments.for(agentId) : null;
 }
 
 const loopParticle = (

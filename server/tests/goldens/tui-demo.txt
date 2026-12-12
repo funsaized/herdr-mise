@@ -1,22 +1,15 @@
 AREA 110x24
 TEXT 00 "MISE — DEMO SERVICE                                                                                           "
-STYLE 00 000..019 fg=Reset bg=Reset mod=BOLD skip=false
 TEXT 01 "Mock feed — Nothing here is real. Herdr socket unavailable · start Herdr · ? help · Workspace: All            "
-TEXT 02 "OBSERVED W 1 · B 0 · P 0 · U 0 · SHOWN 1/1 · HIDDEN 0 · OLDEST BLOCKED None                                   "
+TEXT 02 "1 working                                                                                                     "
 TEXT 03 "──────────────────────────────────────────────────────────────────────────────────────────────────────────────"
 TEXT 04 "┌Kitchen status · 1-1/1 · 0 blocked──────────────────────────────────────────────────────────────────────────┐"
 TEXT 05 "│   AGENT          KIND        PANE        WORKSPACE        STATE                 ELAPSED   TICKETS MISE     │"
-STYLE 05 001..109 fg=Reset bg=Reset mod=BOLD skip=false
 TEXT 06 "│   Cook demo      Unavailable Unavailable customer-api     WORKING / ON THE FIRE 2m 5s     7       1h 1m    │"
-STYLE 06 004..018 fg=Indexed(67) bg=Reset mod=NONE skip=false
-STYLE 06 060..081 fg=Indexed(208) bg=Reset mod=NONE skip=false
 TEXT 07 "└────────────────────────────────────────────────────────────────────────────────────────────────────────────┘"
 TEXT 08 "┌86 BOARD────────────────────────────────────────────────────────────────────────────────────────────────────┐"
-STYLE 08 000..110 fg=Rgb(233, 228, 208) bg=Rgb(36, 53, 41) mod=NONE skip=false
 TEXT 09 "│Cook finished · mise 1h 1m · FINAL 86'D / SESSION ENDED                                                     │"
-STYLE 09 000..110 fg=Rgb(233, 228, 208) bg=Rgb(36, 53, 41) mod=NONE skip=false
 TEXT 10 "└────────────────────────────────────────────────────────────────────────────────────────────────────────────┘"
-STYLE 10 000..110 fg=Rgb(233, 228, 208) bg=Rgb(36, 53, 41) mod=NONE skip=false
 TEXT 11 "                                                                                                              "
 TEXT 12 "                                                                                                              "
 TEXT 13 "                                                                                                              "
@@ -29,4 +22,11 @@ TEXT 19 "                                                                       
 TEXT 20 "                                                                                                              "
 TEXT 21 "                                                                                                              "
 TEXT 22 "                                                                                                              "
-TEXT 23 "HTTP 127.0.0.1:8686 unavailable · q / Esc quit · b next blocked · w scope · a all · 86 1/64                   "
+TEXT 23 "Web :8686 busy · q / Esc quit · ? help · 86 1/64 · f freezer · w scope · a all · R recap                      "
+STYLE 00 000..019 fg=Reset bg=Reset mod=BOLD diff=None
+STYLE 05 001..109 fg=Reset bg=Reset mod=BOLD diff=None
+STYLE 06 004..018 fg=Indexed(67) bg=Reset mod=NONE diff=None
+STYLE 06 060..081 fg=Indexed(208) bg=Reset mod=NONE diff=None
+STYLE 08 000..110 fg=Rgb(233, 228, 208) bg=Rgb(36, 53, 41) mod=NONE diff=None
+STYLE 09 000..110 fg=Rgb(233, 228, 208) bg=Rgb(36, 53, 41) mod=NONE diff=None
+STYLE 10 000..110 fg=Rgb(233, 228, 208) bg=Rgb(36, 53, 41) mod=NONE diff=None

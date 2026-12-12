@@ -8,14 +8,6 @@ import attentionTiming from "./attention-story.json";
 import { BOARD_LIMIT } from "./state/store";
 import type { ThemeChoice } from "./theme/theme";
 
-export type VisualPreset = AgentState | "mixed" | "attention";
-export type VisualAgentCount = number;
-export interface VisualConfig {
-  preset: VisualPreset;
-  agents: VisualAgentCount;
-  theme: ThemeChoice;
-}
-
 export const visualPresets = [
   "idle",
   "working",
@@ -24,16 +16,17 @@ export const visualPresets = [
   "ended",
   "mixed",
   "attention",
-] as const satisfies readonly VisualPreset[];
+] as const satisfies readonly (AgentState | "mixed" | "attention")[];
+
+interface VisualConfig {
+  preset: (typeof visualPresets)[number];
+  agents: number;
+  theme: ThemeChoice;
+}
+
 export const visualAgentCounts = [
   0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
 ] as const;
-const presets = new Set<VisualPreset>(visualPresets);
-export const defaultVisualConfig: VisualConfig = {
-  preset: "mixed",
-  agents: 6,
-  theme: "light",
-};
 
 export function isVisualMode(mode: string) {
   return mode === "visual";
@@ -42,20 +35,11 @@ export function isVisualMode(mode: string) {
 export function parseVisualConfig(search: string): VisualConfig {
   const query = new URLSearchParams(search),
     preset = query.get("preset"),
-    countValue = query.get("agents"),
-    count = Number(countValue);
+    count = Number(query.get("agents")?.trim() || NaN);
   return {
-    preset:
-      preset !== null && presets.has(preset as VisualPreset)
-        ? (preset as VisualPreset)
-        : defaultVisualConfig.preset,
+    preset: visualPresets.find((value) => value === preset) ?? "mixed",
     agents:
-      countValue !== null &&
-      Number.isInteger(count) &&
-      count >= 0 &&
-      count <= BOARD_LIMIT
-        ? (count as VisualAgentCount)
-        : defaultVisualConfig.agents,
+      Number.isInteger(count) && count >= 0 && count <= BOARD_LIMIT ? count : 6,
     theme: query.get("theme") === "dinner" ? "dark" : "light",
   };
 }

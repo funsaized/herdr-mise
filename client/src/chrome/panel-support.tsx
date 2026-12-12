@@ -61,9 +61,7 @@ function computePanelPlacement(
       top: `min(${top}px, calc(100dvh - ${panelMargin + 44}px))`,
       right: "auto",
       bottom: "auto",
-      // --panelMaxHeight lets CSS shrink the panel the moment a sibling
-      // surface (such as an opened Recap) claims space, before remeasuring.
-      maxHeight: `min(${maxHeight}px, calc(100dvh - ${top + panelMargin}px), var(--panelMaxHeight, 100dvh))`,
+      maxHeight: `min(${maxHeight}px, calc(100dvh - ${top + panelMargin}px))`,
       overflowY: "auto",
     },
   };
@@ -127,10 +125,8 @@ export function FocusedPanel({
             ".freezerInspector",
             ".demoPlacard",
             ".emptyPill",
-            // The renderer-fallback list paints above chrome, so panels
-            // opened from its rows must sit beside it, not under it.
+            ".revealCleared",
             ".rendererFallback",
-            ".serviceRecap[open] > div",
           ].map((selector) =>
             document.querySelector(selector)?.getBoundingClientRect(),
           ),
@@ -177,14 +173,6 @@ export function FocusedPanel({
     };
     update();
     window.addEventListener("resize", update);
-    // An opened or closed Recap changes the space this panel may use; its
-    // body renders after the toggle event, so measure on the next frame.
-    let frame = 0;
-    const afterToggle = () => {
-      cancelAnimationFrame(frame);
-      frame = requestAnimationFrame(update);
-    };
-    document.addEventListener("toggle", afterToggle, true);
     let observer: ResizeObserver | undefined;
     if (typeof ResizeObserver !== "undefined" && ref.current) {
       observer = new ResizeObserver(update);
@@ -192,8 +180,6 @@ export function FocusedPanel({
     }
     return () => {
       window.removeEventListener("resize", update);
-      document.removeEventListener("toggle", afterToggle, true);
-      cancelAnimationFrame(frame);
       observer?.disconnect();
     };
   }, [anchor, avoid]);

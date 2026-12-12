@@ -1,0 +1,8 @@
+{
+  "extends": "../client/tsconfig.app.json",
+  "compilerOptions": {
+    "allowJs": true,
+    "typeRoots": ["../client/node_modules/@types"]
+  },
+  "include": ["../client/src/vite-env.d.ts", "*.ts", "../perf/*.ts"]
+}

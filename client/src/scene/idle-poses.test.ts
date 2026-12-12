@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 import type { Graphics } from "pixi.js";
 import { tokens } from "../theme/tokens";
 import {
-  assignedIdlePose,
   drawIdlePose,
   drawPrepPose,
   drawStatePose,
@@ -106,11 +105,12 @@ const horizontalBounds = (graphics: RecordingGraphics) => [
 ];
 
 describe("idle pose assignment", () => {
+  const idle = (id: string) => ({ id, state: "idle" as const });
   it("cycles every sparse idle pose and keeps an agent stable for the session", () => {
     const assignments = new IdlePoseAssignments(() => 0);
     const ids = ["a", "b", "c", "d", "e", "f"];
 
-    expect(ids.map((id) => assignments.for(id))).toEqual([
+    expect(ids.map((id) => assignments.assign(idle(id)))).toEqual([
       "coffeeBreak",
       "lean",
       "sleep",
@@ -118,15 +118,27 @@ describe("idle pose assignment", () => {
       "ticketRailGlance",
       "coffeeBreak",
     ]);
-    expect(assignments.for("c")).toBe("sleep");
-    expect(new Set(ids.slice(0, 5).map((id) => assignments.for(id)))).toEqual(
-      new Set(IDLE_POSES),
-    );
+    expect(assignments.assign(idle("c"))).toBe("sleep");
+    expect(
+      new Set(ids.slice(0, 5).map((id) => assignments.assign(idle(id)))),
+    ).toEqual(new Set(IDLE_POSES));
+  });
+
+  it("forgets ended cooks without changing the pose of an active cook", () => {
+    const poses = new IdlePoseAssignments(() => 0);
+    poses.assign(idle("left"));
+    poses.assign(idle("stays"));
+    poses.retain(new Map([["stays", true]]));
+    expect(poses.get("left")).toBeUndefined();
+    expect(poses.get("stays")).toBe("lean");
+    expect(poses.assign(idle("next"))).toBe("sleep");
   });
 
   it("rotates the balanced pose sequence from a session-random starting point", () => {
     const assignments = new IdlePoseAssignments(() => 0.5);
-    expect(["a", "b", "c", "d", "e"].map((id) => assignments.for(id))).toEqual([
+    expect(
+      ["a", "b", "c", "d", "e"].map((id) => assignments.assign(idle(id))),
+    ).toEqual([
       "sleep",
       "toqueAdjust",
       "ticketRailGlance",
@@ -137,9 +149,9 @@ describe("idle pose assignment", () => {
 
   it("assigns decoration only to operationally idle agents", () => {
     const assignments = new IdlePoseAssignments(() => 0);
-    expect(assignedIdlePose("idle", "a", assignments)).toBe("coffeeBreak");
+    expect(assignments.assign(idle("a"))).toBe("coffeeBreak");
     for (const state of ["working", "blocked", "done", "ended"] as const) {
-      expect(assignedIdlePose(state, state, assignments)).toBeNull();
+      expect(assignments.assign({ state, id: state })).toBeNull();
     }
   });
 });

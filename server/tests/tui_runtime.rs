@@ -9,9 +9,12 @@ use std::{
 
 use herdr_mise_server::{
     feed::Feed,
-    protocol::{AgentRecord, AgentState, AgentStateEvent, AppMode, SessionStats, SourceStatus},
+    protocol::{
+        AgentRecord, AgentState, AgentStateEvent, AppMode, DeltaOperation, SessionStats,
+        SourceStatus,
+    },
     runtime::{parse_command, Command, Mode},
-    tui::{state::AgentTable, BindWarning},
+    tui::state::AgentTable,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -40,27 +43,6 @@ fn arguments_preserve_modes_and_accept_one_documented_option() {
     assert!(parse_command(["--tui".to_string(), "extra".to_string()]).is_err());
 }
 
-#[test]
-fn bind_conflict_becomes_one_tui_warning() {
-    let address = SocketAddr::from(([127, 0, 0, 1], 8686));
-    let mut warning = BindWarning::default();
-    let conflict = || std::io::Error::new(std::io::ErrorKind::AddrInUse, "address in use");
-    assert!(herdr_mise_server::runtime::downgrade_tui_bind::<()>(
-        Err(conflict()),
-        address,
-        &mut warning
-    )
-    .is_none());
-    assert!(warning.message().unwrap().contains(&address.to_string()));
-    let first = warning.message().unwrap().to_string();
-    let _ = herdr_mise_server::runtime::downgrade_tui_bind::<()>(
-        Err(conflict()),
-        address,
-        &mut warning,
-    );
-    assert_eq!(warning.message(), Some(first.as_str()));
-}
-
 #[tokio::test]
 async fn fixed_feed_snapshot_applies_through_real_reducer() {
     let active = AgentRecord {
@@ -87,9 +69,9 @@ async fn fixed_feed_snapshot_applies_through_real_reducer() {
     ended.session.runtime_ms = 90_000;
     ended.session.tickets = 3;
     let feed = Feed::fixed(AppMode::Live, vec![active]).await;
-    let mut receiver = feed.subscribe();
+    let (mut receiver, snapshot) = feed.subscribe_snapshot().await;
     let mut table = AgentTable::default();
-    table.apply(feed.snapshot().await);
+    table.apply(snapshot);
     assert_eq!(table.mode(), AppMode::Live);
     assert_eq!(table.agents().count(), 1);
     feed.publish(ended).await;
@@ -97,9 +79,9 @@ async fn fixed_feed_snapshot_applies_through_real_reducer() {
     assert_eq!(table.agents().count(), 0);
     assert_eq!(table.board().len(), 1);
     assert_eq!(table.board()[0].id, "fixed-a");
-    assert_eq!(table.board()[0].final_state, AgentState::Blocked);
-    assert_eq!(table.board()[0].runtime_ms, 90_000);
-    assert_eq!(table.board()[0].tickets, 3);
+    assert_eq!(table.board()[0].final_state, Some(AgentState::Blocked));
+    assert_eq!(table.board()[0].session.runtime_ms, 90_000);
+    assert_eq!(table.board()[0].session.tickets, 3);
 }
 
 #[test]
@@ -400,7 +382,7 @@ async fn fixture_feed_service_recap_preserves_observed_waits() {
     source.publish(blocked.clone());
     source.notify();
     let blocked_event = wait_for_event(&mut events, |event| {
-        matches!(event, AgentStateEvent::Delta { agent: Some(agent), .. } if agent.state == AgentState::Blocked)
+        matches!(event, AgentStateEvent::Delta { operation: DeltaOperation::Upsert { agent }, .. } if agent.state == AgentState::Blocked)
     })
     .await;
     table.apply_at(blocked_event, 3_000);
@@ -440,7 +422,7 @@ async fn fixture_feed_service_recap_preserves_observed_waits() {
     let working = wait_for_event(&mut events, |event| {
         matches!(
             event,
-            AgentStateEvent::Delta { agent: Some(agent), .. } if agent.state == AgentState::Working
+            AgentStateEvent::Delta { operation: DeltaOperation::Upsert { agent }, .. } if agent.state == AgentState::Working
         )
     })
     .await;
@@ -451,7 +433,7 @@ async fn fixture_feed_service_recap_preserves_observed_waits() {
     let done = wait_for_event(&mut events, |event| {
         matches!(
             event,
-            AgentStateEvent::Delta { agent: Some(agent), .. } if agent.state == AgentState::Done
+            AgentStateEvent::Delta { operation: DeltaOperation::Upsert { agent }, .. } if agent.state == AgentState::Done
         )
     })
     .await;
@@ -464,7 +446,7 @@ async fn fixture_feed_service_recap_preserves_observed_waits() {
     let ended = wait_for_event(&mut events, |event| {
         matches!(
             event,
-            AgentStateEvent::Delta { agent: Some(agent), .. } if agent.state == AgentState::Ended
+            AgentStateEvent::Delta { operation: DeltaOperation::Upsert { agent }, .. } if agent.state == AgentState::Ended
         )
     })
     .await;

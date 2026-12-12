@@ -105,6 +105,7 @@ function cssFilters(selector) {
 }
 const checks = [
   ["text", "panel", 4.5],
+  ["white", "blocked", 4.5],
   ["textMuted", "panel", 4.5],
   ["secondary", "panel", 4.5],
   ["tertiary", "panel", 4.5],

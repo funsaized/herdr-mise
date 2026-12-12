@@ -38,16 +38,13 @@ import { SemanticStationControls } from "./chrome/SemanticStationControls";
 import { clientStore } from "./runtime";
 import {
   freezerAnnouncement,
-  freezerInspectorLabel,
-  freezerInspectorName,
+  freezerNames,
   humanStateWords,
   nextBlockedAgent,
-  orderedBlockedAgents,
-  semanticAgentsEqual,
   semanticStationLabel,
   type SemanticAgent,
 } from "./state/semantic-stations";
-import { BOARD_LIMIT } from "./state/store";
+import { AgentStore, BOARD_LIMIT } from "./state/store";
 import { isGlobalEscape, isInteractiveKeyboardTarget } from "./keyboard";
 
 class FakeWebSocket {
@@ -79,7 +76,7 @@ afterEach(() => {
     type: "delta",
     mode: "live",
     operation: "remove",
-    agentId: beforeMove.agents[0].terminal_id,
+    agentId: beforeMove.agents[0]!.terminal_id,
   });
   clientStore.apply({
     version: 1,
@@ -114,6 +111,33 @@ const panelAgent = (id: string, name: string): AgentRecord => ({
   session: { runtimeMs: 1_000, tickets: 1 },
 });
 
+it("counts only UTF-8 bytes received while the stats panel is open", () => {
+  vi.useFakeTimers();
+  vi.stubGlobal("WebSocket", FakeWebSocket);
+  render(<App />);
+  const socket = FakeWebSocket.instances.at(-1)!;
+  const send = (data: string) => act(() => socket.onmessage?.({ data }));
+  const toggle = () => fireEvent.keyDown(window, { key: "s" });
+  const frame = JSON.stringify({
+    ...attentionFixture,
+    agents: [{ ...attentionFixture.agents[0]!, name: "Mise 🥕" }],
+  });
+  send(JSON.stringify(attentionFixture));
+  toggle();
+  send(frame);
+  act(() => vi.advanceTimersByTime(1_000));
+  expect(screen.getByLabelText("Performance statistics").textContent).toContain(
+    "socket " + new TextEncoder().encode(frame).byteLength + " B/s",
+  );
+  toggle();
+  send(frame);
+  toggle();
+  act(() => vi.advanceTimersByTime(1_000));
+  expect(screen.getByLabelText("Performance statistics").textContent).toContain(
+    "socket 0 B/s",
+  );
+});
+
 it("requests desktop notification permission only from an explicit enable gesture", async () => {
   vi.stubGlobal("WebSocket", FakeWebSocket);
   let resolve!: (value: NotificationPermission) => void;
@@ -131,12 +155,17 @@ it("requests desktop notification permission only from an explicit enable gestur
   toggle.focus();
   await userEvent.keyboard("{Enter}");
   expect(requestPermission).toHaveBeenCalledOnce();
+  expect(
+    screen.getByText(/Waiting for browser permission/).getAttribute("role"),
+  ).toBe("status");
   await act(async () => resolve("granted"));
   expect(toggle.getAttribute("aria-checked")).toBe("true");
   fireEvent.click(toggle);
   expect(toggle.getAttribute("aria-checked")).toBe("false");
   fireEvent.click(toggle);
   fireEvent.click(toggle);
+  expect(requestPermission).toHaveBeenCalledTimes(2);
+  expect(screen.getByText(/cancelled/).getAttribute("role")).toBe("status");
   await act(async () => resolve("granted"));
   expect(toggle.getAttribute("aria-checked")).toBe("false");
   fireEvent.click(toggle);
@@ -263,7 +292,7 @@ it("settings selection replaces settings with agent details in one action", () =
   fireEvent.click(alpha);
   expect(document.activeElement).toBe(screen.getByLabelText("Alpha details"));
   fireEvent.click(screen.getByRole("button", { name: "Open settings" }));
-  expect(clientStore.coarse().selectedId).toBeNull();
+  expect(clientStore.snapshot().selectedId).toBeNull();
   expect(document.activeElement).toBe(screen.getByLabelText("Settings"));
   fireEvent.click(alpha);
   expect(screen.queryByLabelText("Settings")).toBeNull();
@@ -281,6 +310,36 @@ it("settings selection replaces settings with agent details in one action", () =
   expect(document.activeElement).toBe(screen.getByLabelText("Beta details"));
   fireEvent.click(screen.getByRole("button", { name: "Close panel" }));
   expect(document.activeElement).toBe(beta);
+});
+
+it("can reach the waiting cook after closing a tool or from the freezer", async () => {
+  vi.stubGlobal("WebSocket", FakeWebSocket);
+  clientStore.apply({
+    version: 1,
+    type: "snapshot",
+    mode: "live",
+    sourceStatus: "connected",
+    agents: [{ ...panelAgent("waiting", "Codex"), state: "blocked" }],
+  });
+  render(<App />);
+  const freezer = screen.getByRole("button", { name: "Freezer" });
+  const waiting = () => screen.getByRole("button", { name: /^Codex, Blocked/ });
+  await userEvent.click(screen.getByRole("button", { name: "Open settings" }));
+  await userEvent.keyboard("{Escape}b");
+  expect(document.activeElement).toBe(waiting());
+  await userEvent.click(freezer);
+  await userEvent.click(screen.getByRole("button", { name: /^Next blocked:/ }));
+  expect(freezer.getAttribute("aria-pressed")).toBe("false");
+  expect(document.activeElement).toBe(waiting());
+  await userEvent.keyboard("{Enter}");
+  expect(document.activeElement).toBe(screen.getByLabelText("Codex details"));
+  await userEvent.keyboard("b");
+  expect(screen.queryByLabelText("Codex details")).toBeNull();
+  expect(document.activeElement).toBe(waiting());
+  await userEvent.click(screen.getByRole("button", { name: "Open settings" }));
+  await userEvent.keyboard("b");
+  expect(screen.queryByLabelText("Settings")).toBeNull();
+  expect(document.activeElement).toBe(waiting());
 });
 
 it("locator keyboard scrolling does not navigate stations and Escape still closes details", () => {
@@ -319,7 +378,7 @@ it("opening settings clears selection and scene focus without restoring the old 
   fireEvent.click(screen.getByRole("button", { name: /Alpha, Working/ }));
   expect(sceneFocus).toHaveBeenLastCalledWith("a");
   fireEvent.click(screen.getByRole("button", { name: "Open settings" }));
-  expect(clientStore.coarse().selectedId).toBeNull();
+  expect(clientStore.snapshot().selectedId).toBeNull();
   expect(sceneFocus).toHaveBeenLastCalledWith(null);
   fireEvent.keyDown(window, { key: "Escape" });
   expect(screen.queryByLabelText("Alpha details")).toBeNull();
@@ -411,6 +470,17 @@ it("requests pane identity and keeps selected details across a fixture move", ()
   ).toHaveLength(1);
 
   act(() =>
+    clientStore.apply({
+      version: 1,
+      type: "delta",
+      mode: "live",
+      operation: "upsert",
+      agent: { ...record, session: { runtimeMs: 12_000, tickets: 23 } },
+    }),
+  );
+  expect(within(details).getByText("23")).toBeTruthy();
+
+  act(() =>
     socket.onmessage?.({
       data: JSON.stringify({
         version: 1,
@@ -461,7 +531,7 @@ it("requests pane identity and keeps selected details across a fixture move", ()
       .getByLabelText("Observed in Mise")
       .querySelectorAll("li"),
   ).toHaveLength(1);
-  expect(clientStore.coarse().selectedId).toBe(beforeAgent.terminal_id);
+  expect(clientStore.snapshot().selectedId).toBe(beforeAgent.terminal_id);
 });
 
 describe("global keyboard routing", () => {
@@ -502,13 +572,15 @@ describe("semantic station controls", () => {
     id: "a",
     name: "Codex",
     workspace: "Kitchen",
-    targetState: "blocked",
+    state: "blocked",
     stateEnteredAt: new Date(Date.now() - 65_000).toISOString(),
     blockedPlacement: { kind: "pass", queueOrdinal: 1, queueTotal: 2 },
   };
-  it("uses human state wording, stays out of Tab order, and activates details", () => {
+  it("names the station once and ticks only its visible fallback row", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(Date.parse(agent.stateEnteredAt) + 65_000);
     const onSelect = vi.fn();
-    render(
+    const { rerender } = render(
       <SemanticStationControls
         agents={[agent]}
         tooltipAgentId="a"
@@ -518,43 +590,49 @@ describe("semantic station controls", () => {
     const control = screen.getByRole("button", {
       name: "Codex, Blocked — at the pass, queue 1 of 2, open details",
     });
-    expect(control.getAttribute("tabindex")).toBe("-1");
+    expect(control.tabIndex).toBe(0);
     expect(control.getAttribute("aria-describedby")).toBe("station-tooltip-a");
-    expect(control.textContent).toMatch(/queue 1 of 2 · 1m \d+s blocked/);
+    expect(control.textContent).toBe("Codex");
     fireEvent.click(control);
     expect(onSelect).toHaveBeenCalledWith("a", control);
-  });
-  it("accepts the freezer landmark name without changing button tab behavior", () => {
-    render(
+    rerender(
       <SemanticStationControls
-        agents={[{ ...agent, targetState: "ended" }]}
-        label="Ended chefs"
-        onSelect={() => {}}
+        agents={[{ ...agent, blockedPlacement: undefined }]}
+        fallback
+        onSelect={onSelect}
       />,
     );
-    const navigation = screen.getByRole("navigation", { name: "Ended chefs" });
-    expect(navigation).toBeTruthy();
-    expect(
-      within(navigation).getByRole("button").getAttribute("tabindex"),
-    ).toBe("-1");
-  });
-  it("keeps same-named ended station controls distinct", () => {
-    render(
-      <SemanticStationControls
-        agents={[
-          { ...agent, id: "ended-one", workspace: "", targetState: "ended" },
-          { ...agent, id: "ended-two", workspace: "", targetState: "ended" },
-        ]}
-        label="Ended chefs"
-        onSelect={() => {}}
-      />,
+    expect(screen.getByRole("button").textContent).toContain(
+      "Blocked — waiting · 1m 5s",
     );
-    expect(
-      screen.getByRole("button", { name: /Codex · Unavailable · ended-one,/ }),
-    ).toBeTruthy();
-    expect(
-      screen.getByRole("button", { name: /Codex · Unavailable · ended-two,/ }),
-    ).toBeTruthy();
+    act(() => vi.advanceTimersByTime(1_000));
+    expect(screen.getByRole("button").textContent).toContain("1m 6s");
+  });
+  it("keeps ended visits to one terminal distinct on the kitchen board", () => {
+    const board = [1, 2].map((id) => ({
+      id,
+      sourceId: "terminal",
+      name: "Codex",
+      accentIndex: 0,
+      endedAt: 1000,
+      session: { runtimeMs: id * 1000, tickets: 0 },
+      finalState: "working" as const,
+    }));
+    const select = vi.fn();
+    render(
+      <SemanticStationControls agents={[]} board={board} onSelect={select} />,
+    );
+    const nav = within(
+      screen.getByRole("navigation", { name: "Agent stations" }),
+    );
+    for (const { id } of board) {
+      const button = nav.getByRole("button", {
+        name: new RegExp("^Codex · " + id + " of 2, Ended"),
+      });
+      expect(button.tabIndex).toBe(id === 1 ? 0 : -1);
+      fireEvent.click(button);
+      expect(select).toHaveBeenLastCalledWith(id, button);
+    }
   });
   it("keeps colliding controls distinct when pane locators are unavailable", () => {
     render(
@@ -577,8 +655,7 @@ describe("semantic station controls", () => {
   });
   it("exposes keyboard-operable kitchen paging and blocked totals", () => {
     const onPreviousPage = vi.fn(),
-      onNextPage = vi.fn(),
-      onNextBlocked = vi.fn();
+      onNextPage = vi.fn();
     render(
       <SemanticStationControls
         agents={[agent]}
@@ -588,42 +665,22 @@ describe("semantic station controls", () => {
           capacity: 12,
           pageIndex: 1,
           pageCount: 3,
-          pagerLayout: "standard",
         }}
         blockedTotal={7}
         blockedVisible={1}
         onPreviousPage={onPreviousPage}
         onNextPage={onNextPage}
-        onNextBlocked={onNextBlocked}
         onSelect={() => {}}
       />,
     );
     expect(screen.getByText("Page 2 of 3")).toBeTruthy();
     expect(
-      screen.getByText("1 of 30 cooks shown · 7 blocked / 6 off-page"),
+      screen.getByText("1 of 30 cooks shown · 6 blocked off-page"),
     ).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Previous" }));
     fireEvent.click(screen.getByRole("button", { name: "Next" }));
-    fireEvent.click(screen.getByRole("button", { name: "Next blocked cook" }));
     expect(onPreviousPage).toHaveBeenCalledOnce();
     expect(onNextPage).toHaveBeenCalledOnce();
-    expect(onNextBlocked).toHaveBeenCalledOnce();
-  });
-  it("deduplicates source updates that do not change the semantic slice", () => {
-    const same = [agent],
-      copy = [{ ...agent }];
-    expect(semanticAgentsEqual(same, copy)).toBe(true);
-    expect(semanticAgentsEqual(same, [{ ...agent, paneId: "moved" }])).toBe(
-      false,
-    );
-    expect(semanticAgentsEqual(same, [{ ...agent, targetState: "done" }])).toBe(
-      false,
-    );
-    expect(
-      semanticAgentsEqual(same, [
-        { ...agent, stateEnteredAt: new Date().toISOString() },
-      ]),
-    ).toBe(false);
   });
   it("uses station and location-neutral blocked fallbacks truthfully", () => {
     const { rerender } = render(
@@ -657,16 +714,16 @@ describe("semantic station controls", () => {
     ).toBeTruthy();
   });
   it("keeps the accessible label contract explicit for every human state", () => {
-    for (const targetState of Object.keys(humanStateWords) as Array<
+    for (const state of Object.keys(humanStateWords) as Array<
       keyof typeof humanStateWords
     >)
       expect(
         semanticStationLabel({
           ...agent,
-          targetState,
+          state,
           blockedPlacement: undefined,
         }),
-      ).toContain(humanStateWords[targetState]);
+      ).toContain(humanStateWords[state]);
   });
   it("includes workspace basenames in same-named station controls", () => {
     render(
@@ -711,15 +768,18 @@ it("announces dismissal and reveal while removing the cleared station control", 
   });
   fireEvent.click(station);
   act(() => vi.advanceTimersByTime(50));
-  expect(clientStore.coarse().selectedId).toBeNull();
+  expect(clientStore.snapshot().selectedId).toBeNull();
   expect(
     screen.queryByRole("button", { name: /Example cook, Done/ }),
   ).toBeNull();
   expect(screen.getByLabelText("Agent state announcements").textContent).toBe(
     "Example cook cleared from the kitchen",
   );
-  fireEvent.click(
-    screen.getByRole("button", { name: "1 plated cook cleared — reveal" }),
+  const reveal = screen.getByRole("button", { name: "Reveal 1 plated cook" });
+  expect(reveal.textContent).toContain("0 of 1 shown");
+  fireEvent.click(reveal);
+  expect(document.activeElement).toBe(
+    screen.getByRole("combobox", { name: "Workspace" }),
   );
   expect(screen.getByLabelText("Agent state announcements").textContent).toBe(
     "1 plated cook revealed",
@@ -727,35 +787,74 @@ it("announces dismissal and reveal while removing the cleared station control", 
   expect(
     screen.getByRole("button", { name: /Example cook, Done — plated/ }),
   ).toBeTruthy();
+  act(() => {
+    clientStore.apply({
+      version: 1,
+      type: "snapshot",
+      mode: "demo",
+      sourceStatus: "unavailableSocket",
+      agents: [agent],
+    });
+    vi.advanceTimersByTime(50);
+  });
+  expect(screen.queryByRole("button", { name: /Reveal .* plated/ })).toBeNull();
 });
 
 it("orders valid blocked timestamps oldest-first and cycles every target", () => {
-  const blocked = (id: string, stateEnteredAt: string): SemanticAgent => ({
+  const blocked = (id: string, stateEnteredAt: string): AgentRecord => ({
+      ...attentionFixture.agents[0]!,
       id,
       name: id,
       workspace: "",
       stateKnown: true,
       paneId: undefined,
       agentKind: undefined,
-      targetState: "blocked",
+      state: "blocked",
       stateEnteredAt,
     }),
     agents = [
       blocked("z", "2026-08-01T12:00:00Z"),
       blocked("b", "2026-08-01T11:00:00Z"),
       blocked("a", "2026-08-01T11:00:00Z"),
+      blocked("B", "2026-08-01T11:00:00Z"),
+      blocked("🍲", "2026-08-01T11:00:00Z"),
+      blocked("\ue000", "2026-08-01T11:00:00Z"),
       blocked("invalid", "unknown"),
       { ...blocked("hidden", "2026-08-01T10:00:00Z"), stateKnown: false },
     ];
-  expect(orderedBlockedAgents(agents).map(({ id }) => id)).toEqual([
+  const store = new AgentStore();
+  store.apply({
+    version: 1,
+    type: "snapshot",
+    mode: "live",
+    sourceStatus: "connected",
+    agents,
+  });
+  const waiting = store.snapshot().blocked;
+  expect(waiting.map(({ id }) => id)).toEqual([
+    "B",
     "a",
     "b",
+    "\ue000",
+    "🍲",
     "z",
     "invalid",
   ]);
-  expect(nextBlockedAgent(agents, null)?.id).toBe("a");
-  expect(nextBlockedAgent(agents, "a")?.id).toBe("b");
-  expect(nextBlockedAgent(agents, "invalid")?.id).toBe("a");
+  expect(nextBlockedAgent(waiting, null)?.id).toBe("B");
+  expect(nextBlockedAgent(waiting, "a")?.id).toBe("b");
+  expect(nextBlockedAgent(waiting, "invalid")?.id).toBe("B");
+  const corrected = blocked("z", "2026-08-01T10:30:00Z");
+  store.apply({
+    version: 1,
+    type: "snapshot",
+    mode: "live",
+    sourceStatus: "connected",
+    agents: [corrected, ...agents.slice(1)],
+  });
+  expect(store.snapshot().blocked[0]?.id).toBe("z");
+  expect(store.snapshot().oldestBlockedAt).toBe(
+    Date.parse(corrected.stateEnteredAt),
+  );
 });
 
 it("announces empty, decorative vs inspectable, overflow, and latest-50 freezer capacity", () => {
@@ -779,34 +878,30 @@ it("announces empty, decorative vs inspectable, overflow, and latest-50 freezer 
 
 it("distinguishes repeated freezer names with ended time or retained ordinal", () => {
   const first = {
-      id: "a",
+      id: 1,
       name: "Codex",
       endedAt: Date.parse("2026-08-13T12:00:00Z"),
     },
     later = {
-      id: "a:1",
+      id: 2,
       name: "Codex",
       endedAt: Date.parse("2026-08-13T12:05:00Z"),
     },
     sameMinute = {
-      id: "a:2",
+      id: 3,
       name: "Codex",
       endedAt: first.endedAt,
     },
-    unique = { id: "b", name: "Opus", endedAt: first.endedAt };
-  expect(freezerInspectorName(unique, [first, unique])).toBe("Opus");
-  expect(freezerInspectorName(first, [first, later])).toBe(
+    unique = { id: 4, name: "Opus", endedAt: first.endedAt };
+  expect(freezerNames([first, unique])).toEqual(["Codex", "Opus"]);
+  expect(freezerNames([first, later])[0]).toBe(
     `Codex · ${new Date(first.endedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`,
   );
-  expect(freezerInspectorName(first, [first, sameMinute])).toBe(
+  expect(freezerNames([first, unique, sameMinute])).toEqual([
     "Codex · 1 of 2",
-  );
-  expect(freezerInspectorName(sameMinute, [first, sameMinute])).toBe(
+    "Opus",
     "Codex · 2 of 2",
-  );
-  expect(freezerInspectorLabel(first, [first, sameMinute])).toBe(
-    "Codex · 1 of 2, retained 1 of 2, Ended — 86'd, open details",
-  );
+  ]);
 });
 
 it("lists ended sessions, restores focus, and clears scene focus on Escape", () => {
@@ -863,11 +958,13 @@ it("lists ended sessions, restores focus, and clears scene focus on Escape", () 
   );
   fireEvent.click(buttons[0]!);
   expect(buttons[0]!.getAttribute("aria-current")).toBe("true");
-  expect(clientStore.coarse().selectedId).toBe("cook-b");
+  expect(clientStore.snapshot().selectedId).toBe(
+    Number(buttons[0]!.getAttribute("data-lifetime-id")),
+  );
   expect(screen.getByLabelText("Beta session summary")).toBeTruthy();
   fireEvent.keyDown(window, { key: "Escape" });
   expect(screen.queryByLabelText("Beta session summary")).toBeNull();
-  expect(clientStore.coarse().selectedId).toBeNull();
+  expect(clientStore.snapshot().selectedId).toBeNull();
   expect(
     screen
       .getByRole("button", { name: "Freezer" })
@@ -949,7 +1046,7 @@ it("restores focus to the freezer trigger when the selected session is evicted",
     });
   });
   expect(oldest.isConnected).toBe(false);
-  expect(clientStore.coarse().selectedId).toBeNull();
+  expect(clientStore.snapshot().selectedId).toBeNull();
   expect(document.activeElement).toBe(freezer);
 });
 
@@ -1012,11 +1109,16 @@ it("selects the exact reused board id and shows an empty freezer inspector", () 
     screen.getByRole("navigation", { name: "Ended chefs" }),
   ).getAllByRole("button");
   expect(buttons.map((button) => button.getAttribute("data-agent-id"))).toEqual(
-    ["p-1:1", "p-1"],
+    ["p-1", "p-1"],
+  );
+  expect(buttons[1]?.getAttribute("aria-label")).toMatch(
+    /^Codex · .+, retained 1 of 2, Ended — 86'd, open details$/,
   );
   fireEvent.click(buttons[0]!);
   expect(buttons[0]!.getAttribute("aria-current")).toBe("true");
-  expect(clientStore.coarse().selectedId).toBe("p-1:1");
+  expect(clientStore.snapshot().selectedId).toBe(
+    clientStore.snapshot().board.at(-1)?.id,
+  );
   expect(screen.getByLabelText("Codex session summary")).toBeTruthy();
   expect(screen.getByText("2s")).toBeTruthy();
 });

@@ -272,7 +272,8 @@ export function tuiTape(
   };
   const launch = [
     `stty size > '${tapePath(gridPath)}';`,
-    "exec env",
+    // This recording requires the kitchen scene even on a monochrome host.
+    "exec env -u NO_COLOR",
     ...Object.entries(env).map(([key, value]) => `${key}='${value}'`),
     `'${tapePath(binary)}' --tui`,
   ].join(" ");

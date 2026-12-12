@@ -1,18 +1,18 @@
 version: 2
+multi-ecosystem-groups:
+  maintenance:
+    schedule:
+      interval: weekly
 updates:
   - package-ecosystem: npm
-    directory: /
-    schedule:
-      interval: weekly
-  - package-ecosystem: npm
-    directory: /client
-    schedule:
-      interval: weekly
+    directories: ["/", "/client"]
+    patterns: ["*"]
+    multi-ecosystem-group: maintenance
   - package-ecosystem: cargo
     directory: /
-    schedule:
-      interval: weekly
+    patterns: ["*"]
+    multi-ecosystem-group: maintenance
   - package-ecosystem: github-actions
     directory: /
-    schedule:
-      interval: weekly
+    patterns: ["*"]
+    multi-ecosystem-group: maintenance

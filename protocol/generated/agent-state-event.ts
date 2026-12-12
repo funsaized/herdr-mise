@@ -1,8 +1,11 @@
 // Generated-shape bindings for schema/agent-state-event.v1.schema.json.
 export const PROTOCOL_VERSION = 1 as const;
-export type AgentState = "idle" | "working" | "blocked" | "done" | "ended";
-export type AppMode = "live" | "demo";
-export type SourceStatus = "unavailableSocket" | "timeout" | "unsupportedProtocol" | "incompatibleResponse" | "connected";
+export const AGENT_STATES = ["idle", "working", "blocked", "done", "ended"] as const;
+export type AgentState = typeof AGENT_STATES[number];
+export const APP_MODES = ["live", "demo"] as const;
+export type AppMode = typeof APP_MODES[number];
+export const SOURCE_STATUSES = ["unavailableSocket", "timeout", "unsupportedProtocol", "incompatibleResponse", "connected"] as const;
+export type SourceStatus = typeof SOURCE_STATUSES[number];
 export interface SourceDiagnostic { observedProtocol: number; supportedProtocols: number[]; nextAction: string }
 export interface SessionStats { runtimeMs: number; tickets: number; ticketsAvailable?: boolean }
 export interface WorkspaceRecord { id: string; label: string }

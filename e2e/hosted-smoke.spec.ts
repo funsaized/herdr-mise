@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { expectPreviewAssets } from "./visual-helpers";
 
 const hostedVisualUrl = process.env.HOSTED_VISUAL_URL;
 
@@ -20,16 +21,12 @@ test("hosted visual demo serves static assets without localhost sockets", async 
   await expect(
     page.getByRole("status").filter({ hasText: "DEMO SERVICE" }),
   ).toBeVisible();
-  await expect(page.getByRole("status")).toContainText(
-    "Intentional preview — deterministic mock feed. Nothing here is real.",
-  );
+  await expect(page.getByRole("status")).toContainText("Nothing here is real.");
   const explorer = page.getByRole("complementary", {
     name: "Preview explorer",
   });
   await expect(explorer).toBeVisible();
-  await expect(
-    explorer.getByText("AI coding agents, at a glance"),
-  ).toBeVisible();
+  await expect(explorer.getByText("Herdr Mise")).toBeVisible();
   await expect(
     explorer.getByRole("link", { name: "Install for Herdr" }),
   ).toBeVisible();
@@ -53,18 +50,7 @@ test("hosted visual demo serves static assets without localhost sockets", async 
       name: "Codex, Working — on the fire, open details",
     }),
   ).toHaveCount(1);
-  expect((await request.get("/tui-demo.gif")).status()).toBe(200);
-  expect((await request.get("/tui-demo-poster.png")).status()).toBe(200);
-  for (const [path, type] of [
-    ["/tui-demo.mp4", "video/mp4"],
-    ["/tui-demo.webm", "video/webm"],
-    ["/tui-demo.vtt", "text/vtt"],
-  ]) {
-    const response = await request.get(path);
-    expect(response.status()).toBe(200);
-    expect(response.headers()["content-type"]).toContain(type);
-  }
-  expect((await request.get("/og.png")).status()).toBe(200);
+  await expectPreviewAssets(request);
   await explorer
     .getByRole("combobox", { name: "Scene" })
     .selectOption("blocked");

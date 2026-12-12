@@ -1,4 +1,6 @@
 pub mod canvas;
+#[cfg(test)]
+mod golden;
 pub mod recap;
 pub mod scene;
 pub mod state;
@@ -8,10 +10,7 @@ pub mod view;
 use std::{
     io::{self, stdout},
     panic,
-    sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        OnceLock,
-    },
+    sync::OnceLock,
     time::Duration,
 };
 
@@ -106,41 +105,9 @@ fn startup_terminal_capabilities() -> TerminalCapabilities {
     )
 }
 
-#[derive(Debug, PartialEq)]
-enum FeedDecision<T> {
-    Apply(T),
-    Resnapshot,
-    Closed,
-}
-
-fn decide_feed_event<T: Clone>(
-    receiver: &mut tokio::sync::broadcast::Receiver<T>,
-    event: Result<T, RecvError>,
-) -> FeedDecision<T> {
-    match event {
-        Ok(event) => FeedDecision::Apply(event),
-        Err(RecvError::Lagged(_)) => {
-            *receiver = receiver.resubscribe();
-            FeedDecision::Resnapshot
-        }
-        Err(RecvError::Closed) => FeedDecision::Closed,
-    }
-}
-
-#[derive(Default, Debug)]
-pub struct BindWarning(Option<String>);
-impl BindWarning {
-    pub fn set_once(&mut self, message: String) {
-        if self.0.is_none() {
-            self.0 = Some(message);
-        }
-    }
-    pub fn message(&self) -> Option<&str> {
-        self.0.as_deref()
-    }
-}
-
-static PANIC_RESTORE_INSTALLED: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(test)]
 static PANIC_RESTORE_INSTALL_COUNT: AtomicUsize = AtomicUsize::new(0);
 static PANIC_RESTORE_HOOK: OnceLock<()> = OnceLock::new();
 
@@ -156,14 +123,9 @@ pub fn install_panic_restore_hook() {
             restore_terminal();
             previous(info);
         }));
+        #[cfg(test)]
         PANIC_RESTORE_INSTALL_COUNT.fetch_add(1, Ordering::SeqCst);
-        PANIC_RESTORE_INSTALLED.store(true, Ordering::SeqCst);
     });
-}
-
-#[cfg(test)]
-fn panic_restore_install_count() -> usize {
-    PANIC_RESTORE_INSTALL_COUNT.load(Ordering::SeqCst)
 }
 
 pub(crate) fn retain_selection(
@@ -205,33 +167,19 @@ fn reconcile_scope(scope: &mut Scope, table: &AgentTable) {
 
 fn cycle_scope(scope: &mut Scope, table: &AgentTable) {
     let catalog = table.workspaces();
-    if catalog.is_empty() {
-        scope.id = None;
-        scope.label = None;
-        return;
-    }
-    let current = scope
-        .id
-        .as_deref()
-        .and_then(|id| catalog.iter().position(|workspace| workspace.id == id));
-    match current {
-        Some(index) if index + 1 < catalog.len() => {
-            scope.id = Some(catalog[index + 1].id.clone());
-            scope.label = Some(catalog[index + 1].label.clone());
-        }
-        Some(_) => {
-            scope.id = None;
-            scope.label = None;
-        }
-        None => {
-            scope.id = Some(catalog[0].id.clone());
-            scope.label = Some(catalog[0].label.clone());
-        }
+    let current = catalog
+        .iter()
+        .position(|workspace| Some(&workspace.id) == scope.id.as_ref());
+    if let Some(next) = catalog.get(current.map_or(0, |i| i + 1)) {
+        scope.id = Some(next.id.clone());
+        scope.label = Some(next.label.clone());
+    } else {
+        select_all(scope);
     }
 }
 
 fn cycle_recap_scope(scope: &mut Scope, table: &AgentTable) {
-    let options = table.recap().workspaces();
+    let options = table.recap_workspaces();
     let index = (scope.id.is_some() || scope.label.is_some())
         .then(|| options.iter().position(|w| w.id == scope.id))
         .flatten();
@@ -260,19 +208,6 @@ pub(super) const KEY_QUIT: &str = "q quit";
 pub(super) const KEY_QUIT_ESC: &str = "q / Esc quit";
 pub(super) const KEY_KITCHEN: &str = "f kitchen";
 pub(super) const KEY_ESC_KITCHEN: &str = "Esc kitchen";
-pub(super) fn freezer_keys(selected: bool, compact: bool) -> String {
-    if compact {
-        if selected {
-            "Tab inspect · Esc close".into()
-        } else {
-            "Tab inspect · Esc kitchen".into()
-        }
-    } else if selected {
-        format!("{KEY_INSPECT} · {KEY_KITCHEN} · {KEY_ESC_CLOSE} · {KEY_QUIT}")
-    } else {
-        format!("{KEY_INSPECT} · {KEY_KITCHEN} · {KEY_ESC_KITCHEN} · {KEY_QUIT}")
-    }
-}
 pub(super) const HELP_LINES: [&str; 8] = [
     KEY_HELP,
     KEY_SELECT,
@@ -284,129 +219,43 @@ pub(super) const HELP_LINES: [&str; 8] = [
     KEY_QUIT,
 ];
 
-fn handle_key_with_scope(
-    code: KeyCode,
-    table: &AgentTable,
-    selected_id: &mut Option<String>,
-    view: &mut SceneView,
-    help_open: &mut bool,
-    scope: &mut Scope,
-    shutdown: &CancellationToken,
-) -> bool {
-    if code == KeyCode::Char('q') {
-        shutdown.cancel();
-        true
-    } else if code == KeyCode::Char('?') {
-        *help_open = !*help_open;
-        false
-    } else if *help_open && code == KeyCode::Esc {
-        *help_open = false;
-        false
-    } else if *help_open {
-        false
-    } else if code == KeyCode::Esc && selected_id.is_some() {
-        *selected_id = None;
-        false
-    } else if code == KeyCode::Esc && *view == SceneView::Freezer {
-        *view = SceneView::Kitchen;
-        false
-    } else if code == KeyCode::Esc {
-        shutdown.cancel();
-        true
-    } else if code == KeyCode::Char('f') {
-        *view = match *view {
-            SceneView::Kitchen => SceneView::Freezer,
-            SceneView::Freezer => SceneView::Kitchen,
-        };
-        false
-    } else if code == KeyCode::Char('w') && *view == SceneView::Kitchen {
-        cycle_scope(scope, table);
-        retain_selection(selected_id, table, scope);
-        false
-    } else if code == KeyCode::Char('a') && *view == SceneView::Kitchen {
-        select_all(scope);
-        retain_selection(selected_id, table, scope);
-        false
-    } else if code == KeyCode::Char('b') && *view == SceneView::Kitchen {
-        let agents = table
-            .blocked_agents()
-            .into_iter()
-            .filter(|agent| {
-                scope
-                    .id
-                    .as_deref()
-                    .is_none_or(|id| agent.workspace_id.as_deref() == Some(id))
-            })
-            .collect::<Vec<_>>();
-        if agents.is_empty() {
-            return false;
-        }
-        let current = selected_id
-            .as_ref()
-            .and_then(|id| agents.iter().position(|agent| &agent.id == id));
-        *selected_id = Some(
-            agents[current.map_or(0, |index| (index + 1) % agents.len())]
-                .id
-                .clone(),
-        );
-        false
-    } else if matches!(code, KeyCode::Tab | KeyCode::BackTab) {
-        if *view == SceneView::Freezer {
-            let entries = table.board().iter().rev().collect::<Vec<_>>();
-            if entries.is_empty() {
-                *selected_id = None;
-                return false;
-            }
-            let current = selected_id
-                .as_ref()
-                .and_then(|id| entries.iter().position(|entry| &entry.id == id));
-            let index = if code == KeyCode::BackTab {
-                current.map_or(entries.len() - 1, |index| {
-                    (index + entries.len() - 1) % entries.len()
-                })
-            } else {
-                current.map_or(0, |index| (index + 1) % entries.len())
-            };
-            *selected_id = Some(entries[index].id.clone());
-            return false;
-        }
-        let agents = table.scoped_agents(scope.id.as_deref()).collect::<Vec<_>>();
-        if agents.is_empty() {
-            *selected_id = None;
-            return false;
-        }
-        let current = selected_id
-            .as_ref()
-            .and_then(|id| agents.iter().position(|agent| &agent.id == id));
-        let index = if code == KeyCode::BackTab {
-            current.map_or(agents.len() - 1, |index| {
-                (index + agents.len() - 1) % agents.len()
-            })
-        } else {
-            current.map_or(0, |index| (index + 1) % agents.len())
-        };
-        *selected_id = Some(agents[index].id.clone());
-        false
-    } else {
-        false
+fn cycle_selection<'a>(
+    selected: &mut Option<String>,
+    ids: impl DoubleEndedIterator<Item = &'a str>,
+    backwards: bool,
+) {
+    fn next<'a>(current: Option<&str>, ids: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+        let mut ids = ids.peekable();
+        let first = ids.peek().copied();
+        ids.find(|id| Some(*id) == current)
+            .and_then(|_| ids.next())
+            .or(first)
     }
+    let id = if backwards {
+        next(selected.as_deref(), ids.rev())
+    } else {
+        next(selected.as_deref(), ids)
+    };
+    *selected = id.map(str::to_owned);
 }
 
 fn handle_mouse(
     event: MouseEvent,
     regions: &[HitRegion],
     selected_id: &mut Option<String>,
-    help_open: bool,
-) {
-    if help_open || event.kind != MouseEventKind::Down(MouseButton::Left) {
-        return;
+    overlay_open: bool,
+) -> bool {
+    if overlay_open || event.kind != MouseEventKind::Down(MouseButton::Left) {
+        return false;
     }
     if let Some(region) = regions
         .iter()
         .find(|region| region.contains(event.column, event.row))
     {
         *selected_id = Some(region.agent_id.clone());
+        return true;
     }
+    false
 }
 
 fn scroll_help(code: KeyCode, offset: &mut u16) {
@@ -420,7 +269,7 @@ fn scroll_help(code: KeyCode, offset: &mut u16) {
 }
 
 struct TerminalGuard {
-    board_len: AtomicUsize,
+    board_len: usize,
 }
 impl TerminalGuard {
     fn enter() -> io::Result<Self> {
@@ -430,151 +279,256 @@ impl TerminalGuard {
             restore_terminal();
             return Err(error);
         }
-        Ok(Self {
-            board_len: AtomicUsize::new(0),
-        })
-    }
-
-    fn set_board_len(&self, len: usize) {
-        self.board_len.store(len, Ordering::Relaxed);
+        Ok(Self { board_len: 0 })
     }
 }
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         restore_terminal();
-        eprintln!(
-            "86 board length: {}",
-            self.board_len.load(Ordering::Relaxed)
-        );
+        eprintln!("86 board length: {}", self.board_len);
     }
 }
 
-pub async fn run(feed: Feed, shutdown: CancellationToken, warning: BindWarning) -> io::Result<()> {
+#[derive(Debug, Default, PartialEq)]
+enum Overlay {
+    #[default]
+    None,
+    Help(u16),
+    Recap(Scope, usize),
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct Navigation {
+    selected: Option<String>,
+    freezer_selected: Option<String>,
+    view: SceneView,
+    scope: Scope,
+    offset: usize,
+    overlay: Overlay,
+}
+
+impl Navigation {
+    fn selection(&self) -> Option<&str> {
+        match self.view {
+            SceneView::Kitchen => self.selected.as_deref(),
+            SceneView::Freezer => self.freezer_selected.as_deref(),
+        }
+    }
+
+    fn receive(&mut self, table: &mut AgentTable, event: crate::protocol::AgentStateEvent) {
+        let mode = table.mode();
+        table.apply(event);
+        if table.mode() != mode {
+            let help = self.help_scroll();
+            *self = Self::default();
+            if let Some(offset) = help {
+                self.overlay = Overlay::Help(offset);
+            }
+            return;
+        }
+        reconcile_scope(&mut self.scope, table);
+        retain_selection(&mut self.selected, table, &self.scope);
+        retain_board_selection(&mut self.freezer_selected, table);
+        if let Overlay::Recap(scope, offset) = &mut self.overlay {
+            if scope.label.is_some() {
+                match table
+                    .recap_workspaces()
+                    .into_iter()
+                    .find(|w| w.id == scope.id)
+                {
+                    Some(workspace) => scope.label = Some(workspace.label),
+                    None => {
+                        select_all(scope);
+                        *offset = 0;
+                    }
+                }
+            }
+        }
+    }
+
+    fn help_scroll(&self) -> Option<u16> {
+        if let Overlay::Help(scroll) = self.overlay {
+            Some(scroll)
+        } else {
+            None
+        }
+    }
+
+    fn key(&mut self, key: KeyCode, table: &AgentTable, shutdown: &CancellationToken) -> bool {
+        use KeyCode::{BackTab, Char, Down, Esc, PageDown, PageUp, Tab, Up};
+        match (&mut self.overlay, key) {
+            (_, Char('q')) => shutdown.cancel(),
+            (Overlay::Help(_), Esc | Char('?')) | (Overlay::Recap(..), Esc | Char('r' | 'R')) => {
+                self.overlay = Overlay::None
+            }
+            (Overlay::Help(scroll), key) => scroll_help(key, scroll),
+            (Overlay::Recap(scope, offset), key) => match key {
+                Char('w' | 'a') => {
+                    if key == Char('w') {
+                        cycle_recap_scope(scope, table);
+                    } else {
+                        select_all(scope);
+                    }
+                    *offset = 0;
+                }
+                Down | PageDown => *offset = offset.saturating_add(if key == Down { 1 } else { 8 }),
+                Up | PageUp => *offset = offset.saturating_sub(if key == Up { 1 } else { 8 }),
+                _ => {}
+            },
+            (Overlay::None, Char('?')) => self.overlay = Overlay::Help(0),
+            (Overlay::None, Char('r' | 'R')) => {
+                let mut scope = self.scope.clone();
+                if scope.id.is_some()
+                    && !table.recap().workspaces().iter().any(|w| w.id == scope.id)
+                {
+                    select_all(&mut scope);
+                }
+                self.overlay = Overlay::Recap(scope, 0);
+            }
+            (Overlay::None, Esc) => match self.view {
+                SceneView::Freezer => {
+                    if self.freezer_selected.take().is_none() {
+                        self.view = SceneView::Kitchen;
+                    }
+                }
+                SceneView::Kitchen => {
+                    if self.selected.take().is_none() {
+                        shutdown.cancel();
+                    }
+                }
+            },
+            (Overlay::None, Char('f')) => {
+                self.view = match self.view {
+                    SceneView::Kitchen => SceneView::Freezer,
+                    SceneView::Freezer => SceneView::Kitchen,
+                };
+            }
+            (Overlay::None, Char('w' | 'a')) => {
+                if key == Char('w') {
+                    cycle_scope(&mut self.scope, table);
+                } else {
+                    select_all(&mut self.scope);
+                }
+                retain_selection(&mut self.selected, table, &self.scope);
+            }
+            (Overlay::None, Char('b')) if !table.disconnected() => {
+                let blocked = table.service_summary(self.scope.id.as_deref()).blocked;
+                if !blocked.is_empty() {
+                    if self.view == SceneView::Freezer {
+                        self.view = SceneView::Kitchen;
+                        self.selected = None;
+                    }
+                    cycle_selection(
+                        &mut self.selected,
+                        blocked.into_iter().map(|agent| agent.id.as_str()),
+                        false,
+                    );
+                }
+            }
+            (Overlay::None, Tab | BackTab) => match self.view {
+                SceneView::Kitchen => cycle_selection(
+                    &mut self.selected,
+                    table
+                        .scoped_agents(self.scope.id.as_deref())
+                        .map(|agent| agent.id.as_str()),
+                    key == BackTab,
+                ),
+                SceneView::Freezer => cycle_selection(
+                    &mut self.freezer_selected,
+                    table
+                        .board()
+                        .iter()
+                        .rev()
+                        .map(|entry| entry.lifetime_id.as_str()),
+                    key == BackTab,
+                ),
+            },
+            (Overlay::None, _) => {}
+        }
+        shutdown.is_cancelled()
+    }
+}
+
+pub async fn run(feed: Feed, shutdown: CancellationToken, warning: Option<&str>) -> io::Result<()> {
     let capabilities = startup_terminal_capabilities();
-    let guard = TerminalGuard::enter()?;
+    let mut guard = TerminalGuard::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
     let mut events = EventStream::new();
-    let (mut receiver, snapshot) = feed.subscribe_snapshot().await;
+    let (mut receiver, snapshot) = tokio::select! {
+        ready = feed.subscribe_snapshot() => ready,
+        _ = shutdown.cancelled() => return Ok(()),
+        result = async {
+            tokio::time::sleep(SCENE_TICK_INTERVAL).await;
+            terminal.draw(|frame| {
+                frame.render_widget("Connecting to Herdr…  q quit", frame.area());
+            })?;
+            while let Some(event) = events.next().await {
+                if matches!(event?, Event::Key(key) if key.code == KeyCode::Char('q')) {
+                    break;
+                }
+            }
+            Ok(())
+        } => return result,
+    };
     let mut table = AgentTable::default();
     table.apply_at(snapshot, unix_millis(UtcDateTime::now()));
-    guard.set_board_len(table.board().len());
+    guard.board_len = table.board().len();
     let mut interval = tokio::time::interval(SCENE_TICK_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut tick = 0_u64;
-    let mut selected_id = None;
-    let mut freezer_selected_id = None;
-    let mut table_offset = 0;
-    let mut view = SceneView::default();
-    let mut help_open = false;
-    let mut help_scroll = 0_u16;
-    let mut scope = Scope::default();
-    let mut recap_scope = Scope::default();
-    let mut recap_open = false;
-    let mut recap_offset = 0_usize;
+    let mut navigation = Navigation::default();
     let mut hit_regions = Vec::new();
     loop {
-        retain_selection(&mut selected_id, &table, &scope);
-        retain_board_selection(&mut freezer_selected_id, &table);
-        reconcile_scope(&mut scope, &table);
-        if (recap_scope.id.is_some() || recap_scope.label.is_some())
-            && !table
-                .recap()
-                .workspaces()
-                .iter()
-                .any(|w| w.id == recap_scope.id)
-        {
-            select_all(&mut recap_scope);
-        }
-        let now = UtcDateTime::now();
-        terminal.draw(|frame| {
-            if recap_open {
-                recap_offset = scene::draw_recap(frame, &table, &recap_scope, now, recap_offset);
-                hit_regions.clear();
-                return;
-            }
-            let active_selected = match view {
-                SceneView::Kitchen => selected_id.as_deref(),
-                SceneView::Freezer => freezer_selected_id.as_deref(),
-            };
-            hit_regions = scene::draw_view_scoped_with_help_scroll(
-                frame,
-                &table,
-                warning.message(),
-                now,
-                tick,
-                capabilities.color_mode,
-                capabilities.scene_supported,
-                active_selected,
-                table_offset,
-                view,
-                help_open,
-                help_scroll,
-                capabilities.reduced_motion,
-                &scope,
-            )
-        })?;
-        if view == SceneView::Kitchen {
-            if let Some(first) = hit_regions.iter().find(|region| region.table_row) {
-                table_offset = table
-                    .scoped_agents(scope.id.as_deref())
-                    .position(|agent| agent.id == first.agent_id)
-                    .unwrap_or(table_offset);
-            }
-        }
         tokio::select! {
             _ = shutdown.cancelled() => break,
             _ = interval.tick() => tick = tick.wrapping_add(1),
-            event = receiver.recv() => match decide_feed_event(&mut receiver, event) {
-                FeedDecision::Apply(event) => {
-                    table.apply_at(event, unix_millis(UtcDateTime::now()));
-                    guard.set_board_len(table.board().len());
-                },
-                FeedDecision::Resnapshot => {
-                    table.gap_at(unix_millis(UtcDateTime::now()));
-                    let (cursor, snapshot) = feed.subscribe_snapshot().await;
-                    receiver = cursor;
-                    table.apply_at(snapshot, unix_millis(UtcDateTime::now()));
-                    guard.set_board_len(table.board().len());
-                },
-                FeedDecision::Closed => break,
+            event = receiver.recv() => {
+                let update = match event {
+                    Ok(update) => update,
+                    Err(RecvError::Lagged(_)) => {
+                        table.gap_at(unix_millis(UtcDateTime::now()));
+                        let (cursor, snapshot) = feed.subscribe_snapshot().await;
+                        receiver = cursor;
+                        snapshot
+                    }
+                    Err(RecvError::Closed) => break,
+                };
+                navigation.receive(&mut table, update);
+                guard.board_len = table.board().len();
+                // Keep every transition, but paint a burst together. Ticks and
+                // input still repaint even if the feed stays busy.
+                if !receiver.is_empty() { continue; }
             },
             event = events.next() => match event {
                 Some(Ok(Event::Key(key))) if key.kind == KeyEventKind::Press => {
-                    if matches!(key.code, KeyCode::Char('r' | 'R')) && !help_open {
-                        if !recap_open { recap_scope = scope.clone(); if recap_scope.id.as_ref().is_some_and(|id| !table.recap().workspaces().iter().any(|w| w.id.as_ref() == Some(id))) { select_all(&mut recap_scope); } }
-                        recap_open = !recap_open;
-                        continue;
-                    }
-                    if recap_open {
-                        match key.code {
-                            KeyCode::Char('q') => { shutdown.cancel(); break; }
-                            KeyCode::Esc => recap_open = false,
-                            KeyCode::Char('w') => { cycle_recap_scope(&mut recap_scope, &table); recap_offset = 0; },
-                            KeyCode::Char('a') => { select_all(&mut recap_scope); recap_offset = 0; },
-                            KeyCode::Down | KeyCode::PageDown => recap_offset = recap_offset.saturating_add(if key.code == KeyCode::Down { 1 } else { 8 }),
-                            KeyCode::Up | KeyCode::PageUp => recap_offset = recap_offset.saturating_sub(if key.code == KeyCode::Up { 1 } else { 8 }),
-                            _ => {}
-                        }
-                        continue;
-                    }
-                    if help_open {
-                        scroll_help(key.code, &mut help_scroll);
-                    }
-                    if key.code == KeyCode::Char('?') { help_scroll = 0; }
-                    let active_selected = match view {
-                        SceneView::Kitchen => &mut selected_id,
-                        SceneView::Freezer => &mut freezer_selected_id,
-                    };
-                    if handle_key_with_scope(key.code, &table, active_selected, &mut view, &mut help_open, &mut scope, &shutdown) { break; }
+                    if navigation.key(key.code, &table, &shutdown) { break; }
                 },
-                Some(Ok(Event::Mouse(mouse))) if view == SceneView::Kitchen => {
-                    handle_mouse(mouse, &hit_regions, &mut selected_id, help_open);
+                Some(Ok(Event::Mouse(mouse))) if navigation.view == SceneView::Kitchen => {
+                    if !handle_mouse(mouse, &hit_regions, &mut navigation.selected, navigation.overlay != Overlay::None) {continue;}
                 }
                 Some(Ok(Event::Resize(_, _))) => hit_regions.clear(),
                 Some(Err(error)) => return Err(error),
                 None => break,
-                _ => {}
+                _ => continue,
             }
         }
+        let now = UtcDateTime::now();
+        terminal.draw(|frame| {
+            if let Overlay::Recap(scope, offset) = &mut navigation.overlay {
+                *offset = scene::draw_recap(frame, &table, scope, now, *offset);
+                hit_regions.clear();
+                return;
+            }
+            (navigation.offset, hit_regions) = scene::Screen {
+                table: &table,
+                navigation: &navigation,
+                warning,
+                capabilities,
+                now,
+                tick,
+            }
+            .draw(frame);
+        })?;
     }
     Ok(())
 }
@@ -626,13 +580,17 @@ mod tests {
                 source_status: SourceStatus::Connected,
                 source_diagnostic: None,
                 agents: Vec::new(),
-                workspaces: None,
+                workspaces: Some(vec![crate::protocol::WorkspaceRecord {
+                    id: "old".into(),
+                    label: "new label".into(),
+                }]),
             },
             200,
         );
         let mut scope = Scope::default();
         cycle_recap_scope(&mut scope, &table);
         assert_eq!(scope.id.as_deref(), Some("old"));
+        assert_eq!(scope.label.as_deref(), Some("new label"));
         assert_eq!(
             table.recap().rows(scope.id.as_deref(), 200)[0].id,
             "departed"
@@ -642,13 +600,11 @@ mod tests {
                 AgentStateEvent::Delta {
                     version: 1,
                     mode: AppMode::Live,
-                    operation: DeltaOperation::Upsert,
-                    agent: Some(agent(
+                    operation: DeltaOperation::upsert(agent(
                         format!("new-{index}"),
                         AgentState::Ended,
                         format!("new-{index}"),
                     )),
-                    agent_id: None,
                 },
                 300 + index as i64,
             );
@@ -699,23 +655,15 @@ mod tests {
     fn panic_hook_contract_is_installed_before_raw_mode_helper_returns() {
         install_panic_restore_hook();
         install_panic_restore_hook();
-        assert!(PANIC_RESTORE_INSTALLED.load(Ordering::SeqCst));
-        assert_eq!(panic_restore_install_count(), 1);
+        assert!(PANIC_RESTORE_HOOK.get().is_some());
+        assert_eq!(PANIC_RESTORE_INSTALL_COUNT.load(Ordering::SeqCst), 1);
     }
     #[test]
     fn quit_keys_cancel_shared_token() {
         let table = AgentTable::default();
         for code in [KeyCode::Char('q'), KeyCode::Esc] {
             let token = CancellationToken::new();
-            assert!(handle_key_with_scope(
-                code,
-                &table,
-                &mut None,
-                &mut SceneView::Kitchen,
-                &mut false,
-                &mut Scope::default(),
-                &token
-            ));
+            assert!(Navigation::default().key(code, &table, &token));
             assert!(token.is_cancelled());
         }
     }
@@ -756,93 +704,40 @@ mod tests {
             workspaces: None,
         });
         let quit = CancellationToken::new();
-        let mut selected = Some("a".into());
-        assert!(handle_key_with_scope(
-            KeyCode::Char('q'),
-            &table,
-            &mut selected,
-            &mut SceneView::Kitchen,
-            &mut false,
-            &mut Scope::default(),
-            &quit
-        ));
+        let mut nav = Navigation {
+            selected: Some("a".into()),
+            ..Default::default()
+        };
+        assert!(nav.key(KeyCode::Char('q'), &table, &quit));
         assert!(quit.is_cancelled());
 
         let shutdown = CancellationToken::new();
-        let mut selected = None;
+        let mut nav = Navigation::default();
 
-        assert!(!handle_key_with_scope(
-            KeyCode::Tab,
-            &table,
-            &mut selected,
-            &mut SceneView::Kitchen,
-            &mut false,
-            &mut Scope::default(),
-            &shutdown
-        ));
-        assert_eq!(selected.as_deref(), Some("a"));
-        assert!(!handle_key_with_scope(
-            KeyCode::Tab,
-            &table,
-            &mut selected,
-            &mut SceneView::Kitchen,
-            &mut false,
-            &mut Scope::default(),
-            &shutdown
-        ));
-        assert_eq!(selected.as_deref(), Some("b"));
-        assert!(!handle_key_with_scope(
-            KeyCode::BackTab,
-            &table,
-            &mut selected,
-            &mut SceneView::Kitchen,
-            &mut false,
-            &mut Scope::default(),
-            &shutdown
-        ));
-        assert_eq!(selected.as_deref(), Some("a"));
-        assert!(!handle_key_with_scope(
-            KeyCode::Char('b'),
-            &table,
-            &mut selected,
-            &mut SceneView::Kitchen,
-            &mut false,
-            &mut Scope::default(),
-            &shutdown
-        ));
-        assert_eq!(selected.as_deref(), Some("a"));
-        assert!(!handle_key_with_scope(
-            KeyCode::Esc,
-            &table,
-            &mut selected,
-            &mut SceneView::Kitchen,
-            &mut false,
-            &mut Scope::default(),
-            &shutdown
-        ));
-        assert_eq!(selected, None);
+        assert!(!nav.key(KeyCode::Tab, &table, &shutdown));
+        assert_eq!(nav.selected.as_deref(), Some("a"));
+        assert!(!nav.key(KeyCode::Tab, &table, &shutdown));
+        assert_eq!(nav.selected.as_deref(), Some("b"));
+        assert!(!nav.key(KeyCode::BackTab, &table, &shutdown));
+        assert_eq!(nav.selected.as_deref(), Some("a"));
+        assert!(!nav.key(KeyCode::Char('b'), &table, &shutdown));
+        assert_eq!(nav.selected.as_deref(), Some("a"));
+        assert!(!nav.key(KeyCode::Esc, &table, &shutdown));
+        assert_eq!(nav.selected, None);
         assert!(!shutdown.is_cancelled());
-        assert!(handle_key_with_scope(
-            KeyCode::Esc,
-            &table,
-            &mut selected,
-            &mut SceneView::Kitchen,
-            &mut false,
-            &mut Scope::default(),
-            &shutdown
-        ));
+        assert!(nav.key(KeyCode::Esc, &table, &shutdown));
         assert!(shutdown.is_cancelled());
 
-        selected = Some("b".into());
+        nav.selected = Some("b".into());
         table.apply(AgentStateEvent::Delta {
             version: 1,
             mode: AppMode::Live,
-            operation: DeltaOperation::Remove,
-            agent: None,
-            agent_id: Some("b".into()),
+            operation: DeltaOperation::Remove {
+                agent_id: "b".into(),
+            },
         });
-        retain_selection(&mut selected, &table, &Scope::default());
-        assert_eq!(selected, None);
+        retain_selection(&mut nav.selected, &table, &Scope::default());
+        assert_eq!(nav.selected, None);
     }
 
     #[test]
@@ -882,77 +777,62 @@ mod tests {
             workspaces: None,
         });
         let shutdown = CancellationToken::new();
-        let mut selected = None;
-        assert!(!handle_key_with_scope(
-            KeyCode::Char('b'),
-            &table,
-            &mut selected,
-            &mut SceneView::Kitchen,
-            &mut false,
-            &mut Scope::default(),
-            &shutdown
-        ));
-        assert_eq!(selected.as_deref(), Some("oldest"));
-        assert!(!handle_key_with_scope(
-            KeyCode::Char('b'),
-            &table,
-            &mut selected,
-            &mut SceneView::Kitchen,
-            &mut false,
-            &mut Scope::default(),
-            &shutdown
-        ));
-        assert_eq!(selected.as_deref(), Some("newer"));
-        assert!(!handle_key_with_scope(
-            KeyCode::Char('b'),
-            &table,
-            &mut selected,
-            &mut SceneView::Kitchen,
-            &mut false,
-            &mut Scope::default(),
-            &shutdown
-        ));
-        assert_eq!(selected.as_deref(), Some("oldest"));
+        let mut nav = Navigation::default();
+        assert!(!nav.key(KeyCode::Char('b'), &table, &shutdown));
+        assert_eq!(nav.selected.as_deref(), Some("oldest"));
+        assert!(!nav.key(KeyCode::Char('b'), &table, &shutdown));
+        assert_eq!(nav.selected.as_deref(), Some("newer"));
+        assert!(!nav.key(KeyCode::Char('b'), &table, &shutdown));
+        assert_eq!(nav.selected.as_deref(), Some("oldest"));
+    }
+
+    #[test]
+    fn blocked_shortcut_from_freezer_respects_scope_and_keeps_room_selections_separate() {
+        let mut table = AgentTable::default();
+        let source = include_str!("../../tests/fixtures/snapshot-herdr-0.9.0-p22.json");
+        let snapshot = crate::adapter::Normalizer::default()
+            .normalize_snapshot_value(
+                serde_json::from_str(source).unwrap(),
+                "2026-10-01T10:00:00Z",
+            )
+            .unwrap();
+        table.apply(crate::protocol::AgentStateEvent::Snapshot {
+            version: 1,
+            mode: crate::protocol::AppMode::Live,
+            source_status: crate::protocol::SourceStatus::Connected,
+            source_diagnostic: None,
+            agents: snapshot.agents,
+            workspaces: Some(snapshot.workspaces),
+        });
+        let shutdown = CancellationToken::new();
+        let mut nav = Navigation {
+            view: SceneView::Freezer,
+            freezer_selected: Some("visit".into()),
+            ..Default::default()
+        };
+        nav.scope.id = Some("missing".into());
+        nav.key(KeyCode::Char('b'), &table, &shutdown);
+        assert_eq!(nav.view, SceneView::Freezer);
+        nav.key(KeyCode::Char('a'), &table, &shutdown);
+        assert_eq!(nav.scope, Scope::default());
+        nav.key(KeyCode::Char('b'), &table, &shutdown);
+        assert_eq!(nav.view, SceneView::Kitchen);
+        assert_eq!(nav.selected.as_deref(), Some("fictional-terminal-current"));
+        assert_eq!(nav.freezer_selected.as_deref(), Some("visit"));
     }
 
     #[test]
     fn freezer_key_toggles_and_escape_returns_to_kitchen_before_quitting() {
         let table = AgentTable::default();
         let shutdown = CancellationToken::new();
-        let mut selected = None;
-        let mut view = SceneView::default();
-        let mut help_open = false;
-        assert_eq!(view, SceneView::Kitchen);
-        assert!(!handle_key_with_scope(
-            KeyCode::Char('f'),
-            &table,
-            &mut selected,
-            &mut view,
-            &mut help_open,
-            &mut Scope::default(),
-            &shutdown,
-        ));
-        assert_eq!(view, SceneView::Freezer);
-        assert!(!handle_key_with_scope(
-            KeyCode::Esc,
-            &table,
-            &mut selected,
-            &mut view,
-            &mut help_open,
-            &mut Scope::default(),
-            &shutdown,
-        ));
-        assert_eq!(view, SceneView::Kitchen);
+        let mut nav = Navigation::default();
+        assert_eq!(nav.view, SceneView::Kitchen);
+        assert!(!nav.key(KeyCode::Char('f'), &table, &shutdown));
+        assert_eq!(nav.view, SceneView::Freezer);
+        assert!(!nav.key(KeyCode::Esc, &table, &shutdown));
+        assert_eq!(nav.view, SceneView::Kitchen);
         assert!(!shutdown.is_cancelled());
-        assert!(handle_key_with_scope(
-            KeyCode::Esc,
-            &table,
-            &mut selected,
-            &mut view,
-            &mut help_open,
-            &mut Scope::default(),
-            &shutdown,
-        ));
+        assert!(nav.key(KeyCode::Esc, &table, &shutdown));
         assert!(shutdown.is_cancelled());
     }
 
@@ -972,17 +852,9 @@ mod tests {
             }]),
         });
         let shutdown = CancellationToken::new();
-        let mut scope = Scope::default();
-        assert!(!handle_key_with_scope(
-            KeyCode::Char('w'),
-            &table,
-            &mut None,
-            &mut SceneView::Kitchen,
-            &mut false,
-            &mut scope,
-            &shutdown
-        ));
-        assert_eq!(scope.id.as_deref(), Some("ws-1"));
+        let mut nav = Navigation::default();
+        assert!(!nav.key(KeyCode::Char('w'), &table, &shutdown));
+        assert_eq!(nav.scope.id.as_deref(), Some("ws-1"));
 
         table.apply(AgentStateEvent::Snapshot {
             version: 1,
@@ -995,8 +867,8 @@ mod tests {
                 label: "renamed".into(),
             }]),
         });
-        reconcile_scope(&mut scope, &table);
-        assert_eq!(scope.label.as_deref(), Some("renamed"));
+        reconcile_scope(&mut nav.scope, &table);
+        assert_eq!(nav.scope.label.as_deref(), Some("renamed"));
 
         table.apply(AgentStateEvent::Snapshot {
             version: 1,
@@ -1009,54 +881,39 @@ mod tests {
                 label: "renamed".into(),
             }]),
         });
-        reconcile_scope(&mut scope, &table);
-        assert_eq!(scope.id.as_deref(), Some("ws-1"));
-        assert_eq!(scope.label.as_deref(), Some("renamed"));
-        assert!(!handle_key_with_scope(
-            KeyCode::Char('a'),
-            &table,
-            &mut None,
-            &mut SceneView::Kitchen,
-            &mut false,
-            &mut scope,
-            &shutdown
-        ));
-        assert_eq!(scope, Scope::default());
+        reconcile_scope(&mut nav.scope, &table);
+        assert_eq!(nav.scope.id.as_deref(), Some("ws-1"));
+        assert_eq!(nav.scope.label.as_deref(), Some("renamed"));
+        assert!(!nav.key(KeyCode::Char('a'), &table, &shutdown));
+        assert_eq!(nav.scope, Scope::default());
     }
 
-    #[tokio::test]
-    async fn lag_decision_resubscribes_at_tail_before_resnapshot() {
-        let (sender, mut receiver) = tokio::sync::broadcast::channel(2);
-        sender.send(1).unwrap();
-        sender.send(2).unwrap();
-        sender.send(3).unwrap();
-
-        let lag = receiver.recv().await;
-        assert!(matches!(lag, Err(RecvError::Lagged(_))));
-        assert_eq!(
-            decide_feed_event(&mut receiver, lag),
-            FeedDecision::Resnapshot
+    #[test]
+    fn demo_choices_cannot_hide_live_work_after_a_source_change() {
+        use crate::protocol::{AgentStateEvent, AppMode, SourceStatus};
+        let mut table = AgentTable::default();
+        let mut navigation = Navigation {
+            scope: Scope {
+                id: Some("demo-workspace-0".into()),
+                label: Some("checkout-api".into()),
+            },
+            selected: Some("demo-0".into()),
+            freezer_selected: Some("demo-1".into()),
+            view: SceneView::Freezer,
+            offset: 5,
+            overlay: Overlay::Recap(Scope::default(), 1),
+        };
+        navigation.receive(
+            &mut table,
+            AgentStateEvent::Snapshot {
+                version: 1,
+                mode: AppMode::Live,
+                source_status: SourceStatus::Connected,
+                source_diagnostic: None,
+                agents: vec![],
+                workspaces: Some(vec![]),
+            },
         );
-
-        sender.send(4).unwrap();
-        assert_eq!(receiver.recv().await.unwrap(), 4);
-    }
-
-    #[tokio::test]
-    async fn feed_decision_maps_events_and_closed_channels() {
-        let (sender, mut receiver) = tokio::sync::broadcast::channel(2);
-        sender.send(7).unwrap();
-        let event = receiver.recv().await;
-        assert_eq!(
-            decide_feed_event(&mut receiver, event),
-            FeedDecision::Apply(7)
-        );
-
-        drop(sender);
-        let closed = receiver.recv().await;
-        assert_eq!(
-            decide_feed_event(&mut receiver, closed),
-            FeedDecision::Closed
-        );
+        assert_eq!(navigation, Navigation::default());
     }
 }

@@ -66,6 +66,22 @@ fn help_and_version_are_side_effect_free() {
 }
 
 #[test]
+fn busy_browser_port_names_the_listener_and_never_switches_ports() {
+    let occupied = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = occupied.local_addr().unwrap();
+    let isolated = tempfile::tempdir().unwrap();
+    let result = binary()
+        .env("HERDR_SOCKET_PATH", isolated.path().join("no-herdr.sock"))
+        .env("HERDR_MISE_PORT", address.port().to_string())
+        .env_remove("HERDR_MISE_EXTRA_ORIGINS")
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(error.contains(&address.to_string()), "{error}");
+}
+
+#[test]
 fn diagnostic_uses_real_socket_transport_and_redacts_its_path() {
     let directory = tempfile::tempdir().unwrap();
     let socket_path = directory.path().join("private-herdr.sock");

@@ -23,7 +23,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURES = ROOT / "server" / "tests" / "fixtures"
 SIZES = ((120, 42), (79, 23))
-UNCHANGED_FRAME = b"\x1b[39m\x1b[49m\x1b[59m\x1b[0m\x1b[?25l"
+ANSI = re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]")
 
 
 def positive(value: str) -> float:
@@ -139,7 +139,7 @@ def resize(fd: int, width: int, height: int):
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", height, width, 0, 0))
 
 
-def drain(fd: int, seconds: float) -> bytes:
+def drain(fd: int, seconds: float, until: bytes = b"") -> bytes:
     output = bytearray()
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
@@ -147,6 +147,8 @@ def drain(fd: int, seconds: float) -> bytes:
         if ready:
             try:
                 output.extend(os.read(fd, 65536))
+                if until and until in output:
+                    break
             except OSError:
                 break
     return bytes(output)
@@ -237,18 +239,17 @@ def measure_once(binary: Path, snapshot: dict, size: tuple[int, int], reduced: b
 
 def await_output(master: int, action, expected: bytes, message: str) -> bytes:
     drain(master, 0.05)
-    started = time.monotonic()
     action()
-    output = drain(master, 0.25)
-    if expected not in output or time.monotonic() - started > 0.27:
-        raise AssertionError(f"{message} did not produce PTY output within 250 ms")
+    output = drain(master, 0.25, expected)
+    if expected not in output:
+        raise AssertionError(f"{message} did not show {expected!r} within 250 ms")
     return output
 
 
 def verify_elapsed_change(master: int, message: str):
     drain(master, 0.1)
-    output = drain(master, 1.1).replace(UNCHANGED_FRAME, b"")
-    if not output:
+    # Cursor positioning and style resets alone are not an elapsed-time update.
+    if not re.search(rb"\d", ANSI.sub(b"", drain(master, 1.1))):
         raise AssertionError(f"{message} elapsed text did not advance within one second")
 
 
@@ -260,7 +261,7 @@ def verify(binary: Path):
             process, master = launch(binary, server, 120, 42, reduced=True)
             try:
                 drain(master, 0.5)
-                await_output(master, lambda: os.write(master, b"?"), b"Shift+Tab inspect", "help input")
+                await_output(master, lambda: os.write(master, b"?"), b"Shift+Tab select", "help input")
                 await_output(master, lambda: server.transition(blocked), b"BLOCKED", "Feed transition")
                 verify_elapsed_change(master, "blocked scene")
                 await_output(
@@ -295,6 +296,9 @@ def main():
     if binary != (ROOT / "target/release/herdr-mise").resolve() and not args.commit:
         parser.error("--commit is required with a custom --binary")
 
+    if args.verify:
+        verify(binary)
+
     profiles = (
         ("idle", fixture("snapshot-working-idle-accents.json", "idle"), False),
         ("working", fixture("snapshot-working-idle-accents.json", "working"), False),
@@ -312,8 +316,6 @@ def main():
                     **{key: statistics.median(run[key] for run in runs) for key in runs[0]},
                 }
             )
-    if args.verify:
-        verify(binary)
 
     report = {
         "label": args.label,

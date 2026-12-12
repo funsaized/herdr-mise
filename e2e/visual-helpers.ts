@@ -1,35 +1,8 @@
-import { expect, type Page } from "@playwright/test";
-import { createServer } from "node:net";
-import { computeLayout } from "../client/src/scene/layout";
+import assert from "node:assert/strict";
+import { expect, type APIRequestContext, type Page } from "@playwright/test";
+import type { Rect } from "../client/src/scene/layout";
 
 export const COUNTS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] as const;
-
-export const STATE_WORDS = {
-  idle: "Idle — prepping",
-  working: "Working — on the fire",
-  blocked: "Blocked —",
-  done: "Done — plated",
-} as const;
-
-export const IDENTITIES = [
-  "Codex",
-  "Claude",
-  "Hermes",
-  "OpenClaw",
-  "Gemini",
-  "Aider",
-];
-
-export function expectedNames(preset: string, count: number) {
-  return new Set(
-    Array.from({ length: count }, (_, index) => {
-      if (preset !== "mixed" && preset !== "attention")
-        return `mise-${String(index + 1).padStart(2, "0")}`;
-      const cycle = Math.floor(index / IDENTITIES.length) + 1;
-      return `${IDENTITIES[index % IDENTITIES.length]}${cycle > 1 ? `-${cycle}` : ""}`;
-    }),
-  );
-}
 
 export function watchErrors(page: Page) {
   const errors: string[] = [];
@@ -45,78 +18,10 @@ export function watchErrors(page: Page) {
   return errors;
 }
 
-export type MotionMetrics = {
-  renderCount: number;
-  rafCount: number;
-  motion: {
-    reduced: boolean;
-    activeParticles: number;
-    activeTransitions: number;
-    activeBusserSweeps: number;
-    continuous: boolean;
-    preferenceChanges: number;
-  };
-  blockedIndicators: number;
-  page: {
-    totalCount: number;
-    capacity: number;
-    pageIndex: number;
-    pageCount: number;
-    visibleIds: string[];
-  };
-  stateIndicators: Record<string, number>;
-  endedEntries: number;
-  stationVisuals: Record<
-    string,
-    { accent: string; idlePose: string | null; prepStep: 0 | 1 | null }
-  >;
-  spiritAccents: Record<string, string>;
-  spiritPoseBounds: Record<string, Pick<Box, "width" | "height">>;
-  stationCells: Record<string, Box>;
-  stationNameBounds: Record<string, Box & { text: string }>;
-  stationStatusBounds: Record<string, Box & { text: string }>;
-  activeFocusBounds: Record<string, Box>;
-  activeFocusCornerSizes: Record<string, number>;
-  blockedPlacements: Record<
-    string,
-    {
-      id: string;
-      kind: "pass" | "station";
-      queueOrdinal: number;
-      queueTotal: number;
-      cookBounds: Box;
-      ticket: Box;
-      timer: Box;
-      station: Box;
-      bell: Box;
-      timerText: string;
-      exiting: boolean;
-    }
-  >;
-  view: "kitchen" | "freezer";
-  visibleSpirits: number;
-  board: {
-    headers: string[];
-    rows: { id: string; text: string[] }[];
-    strokedIds: string[];
-  };
-  atmosphere: {
-    window: number;
-    shelf: number;
-    pass: number;
-    workingContact: number;
-    freezerAccents: number;
-  };
-  materials: {
-    wallPlanes: number;
-    floorSeams: number;
-    fixtureShadows: number;
-    passEdges: number;
-    stationGroundings: number;
-  };
-};
+export type MotionMetrics =
+  import("../client/src/scene/kitchen-scene").SceneMetrics;
 
-export type Box = { x: number; y: number; width: number; height: number };
+export type Box = Rect;
 
 export const sceneMetrics = (page: Page) =>
   page.evaluate(() =>
@@ -125,21 +30,49 @@ export const sceneMetrics = (page: Page) =>
     ).__miseSceneMetrics?.(),
   );
 
+export function disableWebGL() {
+  const original = HTMLCanvasElement.prototype.getContext;
+  HTMLCanvasElement.prototype.getContext = function (
+    this: HTMLCanvasElement,
+    ...args: Parameters<typeof original>
+  ) {
+    if (String(args[0]).includes("webgl")) return null;
+    return Reflect.apply(original, this, args);
+  } as typeof original;
+}
+
+export async function expectPreviewAssets(request: APIRequestContext) {
+  expect((await request.get("/tui-demo.gif")).status()).toBe(200);
+  expect((await request.get("/tui-demo-poster.png")).status()).toBe(200);
+  for (const [path, type] of [
+    ["/tui-demo.mp4", "video/mp4"],
+    ["/tui-demo.webm", "video/webm"],
+    ["/tui-demo.vtt", "text/vtt"],
+  ] as const) {
+    const response = await request.get(path);
+    expect(response.status()).toBe(200);
+    expect(response.headers()["content-type"]).toContain(type);
+    if (type === "text/vtt") {
+      const captions = await response.text();
+      expect(captions.startsWith("WEBVTT")).toBe(true);
+      expect(captions).toContain("[b] Jump straight to the cook blocked");
+    }
+  }
+  expect((await request.get("/og.png")).status()).toBe(200);
+}
+
+export async function openExplorer(page: Page) {
+  const explorer = page.getByRole("complementary", {
+    name: "Preview explorer",
+  });
+  await expect(explorer).toBeVisible();
+  const preview = explorer.getByRole("button", { name: "Preview controls" });
+  if (await preview.isVisible()) await preview.press("Enter");
+  await expect(explorer.getByRole("combobox", { name: "Scene" })).toBeVisible();
+}
+
 export const placard = (page: Page) =>
   page.getByRole("status").filter({ hasText: "DEMO SERVICE" });
-
-export async function availablePort() {
-  const server = createServer();
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", resolve);
-  });
-  const address = server.address();
-  if (!address || typeof address === "string")
-    throw new Error("failed to reserve a browser fixture port");
-  await new Promise<void>((resolve) => server.close(() => resolve()));
-  return address.port;
-}
 
 export function boxesIntersect(first: Box, second: Box) {
   return !(
@@ -150,11 +83,11 @@ export function boxesIntersect(first: Box, second: Box) {
   );
 }
 
-export const FULL_STATUSES = new Set([
+const FULL_STATUSES = new Set([
   "PREP",
   "FIRE",
   "AT THE PASS",
-  "BLOCKED AT STATION",
+  "BLOCKED",
   "PLATED",
   "86'D",
   "WORK RESUMED",
@@ -162,19 +95,47 @@ export const FULL_STATUSES = new Set([
 ]);
 
 export function expectInside(inner: Box, outer: Box, tolerance = 3) {
-  expect(inner.x).toBeGreaterThanOrEqual(outer.x - tolerance);
-  expect(inner.y).toBeGreaterThanOrEqual(outer.y - tolerance);
-  expect(inner.x + inner.width).toBeLessThanOrEqual(
-    outer.x + outer.width + tolerance,
-  );
-  expect(inner.y + inner.height).toBeLessThanOrEqual(
-    outer.y + outer.height + tolerance,
-  );
+  if (
+    inner.x >= outer.x - tolerance &&
+    inner.y >= outer.y - tolerance &&
+    inner.x + inner.width <= outer.x + outer.width + tolerance &&
+    inner.y + inner.height <= outer.y + outer.height + tolerance
+  )
+    return;
+  assert.fail(`${JSON.stringify(inner)} is outside ${JSON.stringify(outer)}`);
+}
+
+// These are pure comparisons. Recording a Playwright step for every pair of
+// labels over an entire shift eventually costs more than a sample interval.
+export function assertStationLayout(metrics: MotionMetrics, viewport: Box) {
+  const cells: Box[] = [],
+    labels: Box[] = [];
+  for (const [id, cell] of Object.entries(metrics.stationCells)) {
+    const name = metrics.stationNameBounds[id]!,
+      status = metrics.stationStatusBounds[id]!;
+    assert(name.text.trim(), `Missing name for ${id}`);
+    assert(FULL_STATUSES.has(status.text), `${id} has status "${status.text}"`);
+    expectInside(cell, viewport);
+    assert(
+      !cells.some((other) => boxesIntersect(cell, other)),
+      `Overlapping station ${id}`,
+    );
+    cells.push(cell);
+    for (const label of [name, status]) {
+      expectInside(label, cell);
+      expectInside(label, viewport);
+      assert(
+        !labels.some((other) => boxesIntersect(label, other)),
+        `Overlapping label for ${id}`,
+      );
+      labels.push(label);
+    }
+  }
 }
 
 export async function cycleSceneFocus(page: Page, count: number) {
   const stationIds = new Set<string>(),
-    boardIds = new Set<string>();
+    boardIds = new Set<number>();
   for (let index = 0; index < count; index++) {
     await page.keyboard.press("ArrowRight");
     await expect
@@ -225,30 +186,8 @@ export async function assertResponsiveScene(
     })
     .toBe(true);
   const metrics = (await sceneMetrics(page))!,
-    viewport = {
-      x: 0,
-      y: 0,
-      width: page.viewportSize()!.width,
-      height: page.viewportSize()!.height,
-    },
-    text = Object.entries(metrics.stationNameBounds).flatMap(([id, bounds]) => [
-      { id, bounds },
-      { id, bounds: metrics.stationStatusBounds[id]! },
-    ]);
-  for (const [id, cell] of Object.entries(metrics.stationCells)) {
-    expectInside(cell, viewport);
-    expectInside(metrics.stationNameBounds[id]!, cell);
-    expectInside(metrics.stationStatusBounds[id]!, cell);
-    expect(
-      [...FULL_STATUSES].some((status) =>
-        metrics.stationStatusBounds[id]!.text.startsWith(status),
-      ),
-    ).toBe(true);
-  }
-  for (const [index, first] of text.entries())
-    for (const second of text.slice(index + 1))
-      if (first.id !== second.id)
-        expect(boxesIntersect(first.bounds, second.bounds)).toBe(false);
+    viewport = { x: 0, y: 0, ...page.viewportSize()! };
+  assertStationLayout(metrics, viewport);
 
   const settings = page.getByRole("button", { name: "Open settings" }),
     freezer = page.getByRole("button", { name: "Freezer" });
@@ -286,6 +225,8 @@ export async function assertResponsiveScene(
       'aside[aria-label$="details"], aside[aria-label$="session summary"]',
     ),
   ).toBeVisible();
+  // Keyboard focus can request a new font weight just before the next navigation.
+  await page.evaluate(() => document.fonts.ready);
   await page.keyboard.press("Escape");
   await expect(
     page.locator('[aria-label="Agent stations"] button:focus'),
@@ -299,31 +240,4 @@ export async function assertResponsiveScene(
       );
     })
     .toBe(1);
-}
-
-export function boardRowPoint(width: number, height: number) {
-  const layout = computeLayout(width, height, []),
-    boardWidth = Math.min(layout.unit * 92, layout.wall.width * 0.36);
-  return {
-    x: (layout.wall.width - boardWidth) / 2 + layout.unit * 3 + 16,
-    y: layout.unit * (4 + 12) + 4,
-  };
-}
-
-export async function collectStationNames(page: Page, expected: number) {
-  const names = new Set<string>();
-  const deadline = Date.now() + 25_000;
-  while (names.size < expected && Date.now() < deadline) {
-    await page.keyboard.press("ArrowRight");
-    try {
-      const name = await page
-        .getByRole("tooltip")
-        .locator("strong")
-        .textContent({ timeout: 1_000 });
-      if (name) names.add(name);
-    } catch {
-      /* scene hits not ready yet */
-    }
-  }
-  return names;
 }

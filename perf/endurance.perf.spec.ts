@@ -3,8 +3,11 @@ import { createHash } from "node:crypto";
 import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { arch, cpus, platform, release, totalmem } from "node:os";
 import { isAbsolute, join } from "node:path";
-import { expect, test, type Browser, type Page } from "@playwright/test";
+import { expect, type Browser, type Page } from "@playwright/test";
 import { startFixtureApp, type FixtureApp } from "../e2e/fixture-app";
+import { test } from "./real-tabs";
+import { assertStationLayout, sceneMetrics } from "../e2e/visual-helpers";
+import source from "../server/tests/fixtures/snapshot-herdr-0.8.2-p20.json";
 import { RECAP_LIMIT } from "../client/src/state/recap";
 
 const durationMinutes = Number(
@@ -20,17 +23,7 @@ const durationMinutes = Number(
     { agents: 30, clients: 3 },
     { agents: 60, clients: 1 },
     { agents: 60, clients: 3 },
-  ] as const,
-  statuses = [
-    "PREP",
-    "FIRE",
-    "AT THE PASS",
-    "BLOCKED AT STATION",
-    "PLATED",
-    "86'D",
-    "WORK RESUMED",
-    "UNKNOWN · PREP",
-  ];
+  ] as const;
 
 if (!Number.isFinite(durationMinutes) || durationMinutes <= 0)
   throw new Error("HERDR_MISE_ENDURANCE_DURATION_MINUTES must be positive");
@@ -183,8 +176,6 @@ async function exerciseRecapRetention(
   source: HerdrSnapshot,
   agents: number,
 ): Promise<RecapRetention> {
-  const gotIt = page.getByRole("button", { name: "Got it" });
-  if (await gotIt.isVisible().catch(() => false)) await gotIt.click();
   const recap = page.locator("details.serviceRecap"),
     summary = recap.locator(":scope > summary");
   await summary.click();
@@ -315,6 +306,7 @@ async function environment(browser: Browser, binary: Buffer) {
     cpu: { model: cpu?.model ?? "unknown", logicalCores: cpus().length },
     memoryBytes: totalmem(),
     chromium: browser.version(),
+    tabs: "native",
     playwright: JSON.parse(
       await readFile(
         join(process.cwd(), "node_modules/@playwright/test/package.json"),
@@ -328,8 +320,8 @@ async function environment(browser: Browser, binary: Buffer) {
         vendor: device.vendorString,
         device: device.deviceString,
       })),
-      renderer: info.gpu.auxAttributes.glRenderer,
-      vendor: info.gpu.auxAttributes.glVendor,
+      renderer: info.gpu.auxAttributes?.glRenderer,
+      vendor: info.gpu.auxAttributes?.glVendor,
     },
   };
 }
@@ -361,118 +353,38 @@ async function processSample(pid: number): Promise<Sample["server"]> {
 
 async function assertScene(page: Page, expectedIds: string[]) {
   const stationControls = page
-      .getByRole("navigation", { name: "Agent stations" })
-      .locator("button[data-agent-id]"),
-    sortedExpectedIds = [...expectedIds].sort();
+    .getByRole("navigation", { name: "Agent stations" })
+    .locator("button[data-agent-id]:not([data-lifetime-id])");
   await expect
     .poll(
       () =>
-        stationControls.evaluateAll(
-          (buttons, ids) =>
-            ids.every((id) =>
-              buttons.some(
-                (button) => button.getAttribute("data-agent-id") === id,
-              ),
-            ),
-          expectedIds,
+        stationControls.evaluateAll((buttons) =>
+          buttons.map((b) => b.getAttribute("data-agent-id")).sort(),
         ),
       { timeout: 15_000 },
     )
-    .toBe(true);
-  const metrics = await page.evaluate(() =>
-    (
-      window as typeof window & {
-        __miseSceneMetrics(): {
-          drawCalls: number;
-          stationDisposals: number;
-          rafCount: number;
-          endedEntries: number;
-          stationCells: Record<
-            string,
-            { x: number; y: number; width: number; height: number }
-          >;
-          stationNameBounds: Record<
-            string,
-            {
-              x: number;
-              y: number;
-              width: number;
-              height: number;
-              text: string;
-            }
-          >;
-          stationStatusBounds: Record<
-            string,
-            {
-              x: number;
-              y: number;
-              width: number;
-              height: number;
-              text: string;
-            }
-          >;
-          stateIndicators: Record<string, number>;
-          motion: { activeParticles: number };
-        };
-      }
-    ).__miseSceneMetrics(),
-  );
-  const entries = Object.entries(metrics.stationCells),
-    viewport = page.viewportSize()!;
-  expect(entries.every(([id]) => sortedExpectedIds.includes(id))).toBe(true);
+    .toEqual([...expectedIds].sort());
+  const metrics = (await sceneMetrics(page))!,
+    entries = Object.entries(metrics.stationCells),
+    viewport = { x: 0, y: 0, ...page.viewportSize()! };
+  expect(entries.length).toBeGreaterThan(0);
+  expect(entries.every(([id]) => expectedIds.includes(id))).toBe(true);
   expect(
     Object.values(metrics.stateIndicators).reduce(
       (sum, count) => sum + count,
       0,
     ),
   ).toBe(expectedIds.length);
-  for (const [id, cell] of entries) {
-    const name = metrics.stationNameBounds[id]!,
-      status = metrics.stationStatusBounds[id]!;
-    expect(name.text.trim()).not.toBe("");
-    expect(statuses.some((value) => status.text.startsWith(value))).toBe(true);
-    for (const box of [cell, name, status]) {
-      expect(box.x).toBeGreaterThanOrEqual(-3);
-      expect(box.y).toBeGreaterThanOrEqual(-3);
-      expect(box.x + box.width).toBeLessThanOrEqual(viewport.width + 3);
-      expect(box.y + box.height).toBeLessThanOrEqual(viewport.height + 3);
-    }
-    for (const box of [name, status]) {
-      expect(box.x).toBeGreaterThanOrEqual(cell.x - 3);
-      expect(box.y).toBeGreaterThanOrEqual(cell.y - 3);
-      expect(box.x + box.width).toBeLessThanOrEqual(cell.x + cell.width + 3);
-      expect(box.y + box.height).toBeLessThanOrEqual(cell.y + cell.height + 3);
-    }
-  }
-  for (let first = 0; first < entries.length; first++)
-    for (let second = first + 1; second < entries.length; second++) {
-      const a = entries[first]![1],
-        b = entries[second]![1];
-      expect(
-        a.x + a.width <= b.x ||
-          b.x + b.width <= a.x ||
-          a.y + a.height <= b.y ||
-          b.y + b.height <= a.y,
-      ).toBe(true);
-    }
+  assertStationLayout(metrics, viewport);
   expect(metrics.endedEntries).toBeLessThanOrEqual(50);
   return metrics;
 }
 
-test("eight-hour production-boundary endurance matrix", async ({ browser }) => {
+test("eight-hour production-boundary endurance matrix", async ({ tabs }) => {
   test.setTimeout(durationMinutes * 60_000 + 300_000);
   const binaryPath = join(process.cwd(), "target/release/herdr-mise"),
     binary = await readFile(binaryPath),
-    source = JSON.parse(
-      await readFile(
-        join(
-          process.cwd(),
-          "server/tests/fixtures/snapshot-herdr-0.8.2-p20.json",
-        ),
-        "utf8",
-      ),
-    ) as HerdrSnapshot,
-    identity = await environment(browser, binary),
+    identity = await environment(tabs.browser()!, binary),
     artifactDirectory = join(process.cwd(), "perf/artifacts"),
     runId = new Date().toISOString().replace(/[:.]/g, "-"),
     samplesFile = join(artifactDirectory, `endurance-${runId}.jsonl`),
@@ -482,7 +394,7 @@ test("eight-hour production-boundary endurance matrix", async ({ browser }) => {
     summaries: ScenarioSummary[] = [],
     evidenceLimitations = new Set<string>();
   await mkdir(artifactDirectory, { recursive: true });
-  const record = (value: unknown) =>
+  const record = (value: object) =>
     appendFile(
       samplesFile,
       `${JSON.stringify({ timestamp: new Date().toISOString(), ...value })}\n`,
@@ -505,35 +417,34 @@ test("eight-hour production-boundary endurance matrix", async ({ browser }) => {
         generation = 0,
         completedSessions = 0,
         reconnects = 0;
-      const fixture = await startFixtureApp({
-          prefix: "herdr-mise-endurance-",
-          snapshot,
-          binary: binaryPath,
-        }),
-        context = await browser.newContext({
-          viewport: { width: 1440, height: 1200 },
-        }),
+      await using fixture = await startFixtureApp({
+        snapshot,
+        binary: binaryPath,
+      });
+      const cover = tabs.pages()[0]!,
         pages: Page[] = [],
-        sessions: Awaited<ReturnType<typeof context.newCDPSession>>[] = [],
+        sessions: Awaited<ReturnType<typeof tabs.newCDPSession>>[] = [],
         websocketBytes: number[] = [],
         scenarioSamples: Sample[] = [],
         scenarioStartedAt = Date.now(),
         sampleInterval = Math.min(60_000, targetScenarioMs / 4);
       try {
         for (let index = 0; index < scenario.clients; index++) {
-          const page = await context.newPage(),
-            session = await context.newCDPSession(page);
+          const page = await tabs.newPage(),
+            session = await tabs.newCDPSession(page);
+          pages.push(page);
+          await page.setViewportSize({ width: 1440, height: 1200 });
           websocketBytes.push(0);
           session.on("Network.webSocketFrameReceived", ({ response }) => {
-            websocketBytes[index] += Buffer.byteLength(response.payloadData);
+            websocketBytes[index] =
+              websocketBytes[index]! + Buffer.byteLength(response.payloadData);
           });
           await session.send("Network.enable");
           await session.send("Performance.enable");
           await page.goto(`${fixture.appUrl}/?stats`);
-          pages.push(page);
           sessions.push(session);
         }
-        const cover = await context.newPage();
+        await pages[0]!.bringToFront();
         await record({
           type: "scenario-start",
           ...scenario,
@@ -570,7 +481,8 @@ test("eight-hour production-boundary endurance matrix", async ({ browser }) => {
             snapshot = churn(snapshot, generation);
             fixture.setSnapshot(snapshot);
           }
-          completedSessions += Math.max(1, Math.floor(scenario.agents / 10));
+          if (iteration > 0)
+            completedSessions += Math.max(1, Math.floor(scenario.agents / 10));
 
           if (iteration % 2 === 1) {
             await fixture.stopSource();
@@ -598,10 +510,20 @@ test("eight-hour production-boundary endurance matrix", async ({ browser }) => {
           const visiblePage =
             iteration % 2 === 0 ? pages[iteration % pages.length]! : cover;
           await visiblePage.bringToFront();
+          const allTabs = [...pages, cover];
           await expect
-            .poll(() => visiblePage.evaluate(() => document.visibilityState))
-            .toBe("visible");
-
+            .poll(() =>
+              Promise.all(
+                allTabs.map((page) =>
+                  page.evaluate(() => document.visibilityState),
+                ),
+              ),
+            )
+            .toEqual(
+              allTabs.map((page) =>
+                page === visiblePage ? "visible" : "hidden",
+              ),
+            );
           const clientSamples = [];
           for (let index = 0; index < pages.length; index++) {
             const page = pages[index]!,
@@ -664,14 +586,22 @@ test("eight-hour production-boundary endurance matrix", async ({ browser }) => {
           scenarioSamples.push(sample);
           await record({ type: "sample", scenario, ...sample });
         }
+        expect(
+          scenarioSamples.some((sample) =>
+            sample.clients.some((client) => client.visibility === "hidden"),
+          ),
+        ).toBe(true);
+        expect(
+          scenarioSamples.some((sample) =>
+            sample.clients.some((client) => client.visibility === "visible"),
+          ),
+        ).toBe(true);
         const elapsedMs = Date.now() - scenarioStartedAt,
           summary = summarize(scenario, elapsedMs, scenarioSamples);
         summaries.push(summary);
         await record({ type: "scenario-end", ...summary });
       } finally {
-        for (const session of sessions) await session.detach();
-        await context.close();
-        await fixture.close();
+        await Promise.all(pages.map((page) => page.close()));
       }
     }
 
@@ -681,6 +611,7 @@ test("eight-hour production-boundary endurance matrix", async ({ browser }) => {
         cpu: identity.cpu,
         memoryBytes: identity.memoryBytes,
         chromium: identity.chromium,
+        tabs: identity.tabs,
         playwright: identity.playwright,
         graphics: identity.graphics,
       },
@@ -711,6 +642,15 @@ test("eight-hour production-boundary endurance matrix", async ({ browser }) => {
       const baseline = JSON.parse(
         await readFile(baselinePath, "utf8"),
       ) as typeof summary;
+      if (
+        baseline.requestedDurationMinutes !== durationMinutes ||
+        baseline.scenarios?.length !== scenarios.length ||
+        baseline.allDayEvidence !== allDayEvidence
+      ) {
+        throw new Error(
+          "endurance baseline must cover the same duration and scenarios",
+        );
+      }
       if (
         JSON.stringify(baseline.environment) !==
         JSON.stringify(comparableEnvironment)
