@@ -11,7 +11,14 @@ import { loadSettings, saveSettings } from "./settings-storage";
 import { ServiceRecap } from "./recap";
 
 export type AppMode = FeedMode | "empty" | "disconnected" | "connecting";
-export type ClientDisconnectReason = "incompatibleFeed" | null;
+export type SourceFailure = Pick<
+  Extract<AgentStateEvent, { type: "snapshot" }>,
+  "sourceStatus" | "sourceDiagnostic"
+>;
+export type ClientDisconnectReason =
+  | "incompatibleFeed"
+  | "sourceUnavailable"
+  | null;
 export const HISTORY_LIMIT = 256;
 export const BOARD_LIMIT = 50;
 export interface Settings {
@@ -23,86 +30,85 @@ export interface Settings {
   escalationVignetteMs: number;
   theme: ThemeChoice;
 }
+export function escalationStage(elapsed: number, settings: Settings) {
+  if (elapsed >= settings.escalationVignetteMs) return 2;
+  if (elapsed >= settings.escalationFastMs) return 1;
+  return 0;
+}
+
+// Herdr identifies a terminal with a string. Each finished session gets a
+// local number, so a reopened terminal can never select an old session.
+export type SelectionId = AgentRecord["id"] | BoardEntry["id"];
+type ObservedState = AgentRecord["state"] | "unknown";
+
+function observationOf(agent: AgentRecord): ObservedState {
+  return agent.stateKnown === false ? "unknown" : agent.state;
+}
+
 export interface BoardEntry {
-  id: string;
+  id: number;
   sourceId: string;
   name: string;
   accentIndex: number;
-  runtimeMs: number;
-  tickets: number;
-  ticketsAvailable?: boolean;
+  session: AgentRecord["session"];
   endedAt: number;
-  finalState: AgentRecord["state"];
+  finalState: ObservedState;
 }
 export interface StatePeriod {
-  state: AgentRecord["state"] | "unknown" | "gap";
+  state: ObservedState | "gap";
   startedAt: number;
 }
-export interface AgentMachine extends AgentRecord {
-  targetState: AgentRecord["state"];
-  renderedState: AgentRecord["state"];
-  transitionStartedAt: number;
-  clearAt: number | null;
+export interface ObservedAgent extends AgentRecord {
+  // Local receipt time of this plated visit. Revealing it cancels clearing.
+  clearing: { since: number } | "cleared" | null;
   answerReceivedUntil: number | null;
-  observedEnteredAt?: number;
-  revision: number;
+  // An older authoritative timestamp may correct the displayed wait. Seeing
+  // the old value again must not restart history or the local done timer.
+  latestPeriodAt: number;
   history: readonly StatePeriod[];
 }
 export interface StoreSnapshot {
-  agents: ReadonlyMap<string, AgentMachine>;
-  visibleAgents: ReadonlyMap<string, AgentMachine>;
+  agents: ReadonlyMap<string, ObservedAgent>;
+  visibleAgents: ReadonlyMap<string, ObservedAgent>;
+  blocked: readonly ObservedAgent[];
   board: readonly BoardEntry[];
-  mode: AppMode;
   feedMode: FeedMode;
-  sourceStatus: SourceStatus;
-  sourceDiagnostic: SourceDiagnostic | null;
-  disconnectReason: ClientDisconnectReason;
-  selectedId: string | null;
-  settings: Settings;
-  lastUpdateAt: number;
-}
-export interface CoarseSlice {
-  board: readonly BoardEntry[];
   count: number;
-  visible: number;
   hiddenDone: number;
   working: number;
-  blocked: number;
   plated: number;
   unknown: number;
-  sourceCount: number;
-  visibleCount: number;
-  clearedCount: number;
-  done: number;
   blockedElsewhere: number;
+  oldestBlockedAt: number | null;
   mode: AppMode;
   sourceStatus: SourceStatus;
   sourceDiagnostic: SourceDiagnostic | null;
   disconnectReason: ClientDisconnectReason;
-  selectedId: string | null;
-  selectedWorkspaceId: string | null;
-  selectedWorkspaceLabel: string | null;
-  workspaceUnavailable: boolean;
+  selectedId: SelectionId | null;
+  scope: (WorkspaceRecord & { unavailable?: true }) | null;
   workspaces: readonly WorkspaceRecord[];
   settings: Settings;
 }
 export type StoreEvent =
-  | { type: "clear" | "busser"; agentId: string }
+  | { type: "cleared"; agentIds: readonly string[] }
   | { type: "reveal"; count: number }
-  | { type: "ended"; entry: BoardEntry }
   | {
       type: "state";
       agentId: string;
       from?: AgentRecord["state"];
       to: AgentRecord["state"];
     };
+export type StoreChange =
+  | { type: "kitchen" }
+  | { type: "station"; agentId: string }
+  | { type: "session" };
 type Listener<T> = (value: T) => void;
 export interface Scheduler {
   now(): number;
   setTimeout(fn: () => void, ms: number): unknown;
   clearTimeout(id: unknown): void;
 }
-const nativeScheduler: Scheduler = {
+export const nativeScheduler: Scheduler = {
   now: () => Date.now(),
   setTimeout: (fn, ms) => globalThis.setTimeout(fn, ms),
   clearTimeout: (id) => globalThis.clearTimeout(id as number),
@@ -117,32 +123,43 @@ export const defaultSettings: Settings = {
   theme: "system",
 };
 
+function enteredAt(agent: AgentRecord) {
+  const stamp = Date.parse(agent.stateEnteredAt);
+  return Number.isFinite(stamp) ? stamp : Infinity;
+}
+
+// Terminal IDs are opaque. Match Rust's Unicode order even for non-BMP IDs,
+// so language settings cannot change which waiting cook B selects.
+function compareIds(a: string, b: string) {
+  for (let i = 0; i < Math.min(a.length, b.length); i++) {
+    const order = a.codePointAt(i)! - b.codePointAt(i)!;
+    if (order) return order;
+  }
+  return a.length - b.length;
+}
+
 export class AgentStore {
   private recap = new ServiceRecap();
   recapSummary(scope: string | null | undefined, now = this.scheduler.now()) {
     return this.recap.summary(scope, now);
   }
-  private agents = new Map<string, AgentMachine>();
+  private agents = new Map<string, ObservedAgent>();
   private board: BoardEntry[] = [];
   private mode: AppMode = "connecting";
   private feedMode: FeedMode = "live";
   private sourceStatus: SourceStatus = "connected";
   private sourceDiagnostic: SourceDiagnostic | null = null;
   private disconnectReason: ClientDisconnectReason = null;
-  private selectedId: string | null = null;
+  private selectedId: SelectionId | null = null;
   private workspaces: WorkspaceRecord[] = [];
-  private selectedWorkspaceId: string | null = null;
-  private selectedWorkspaceLabel: string | null = null;
-  private workspaceUnavailable = false;
+  private scope: StoreSnapshot["scope"] = null;
   private settings: Settings;
-  private lastUpdateAt = 0;
-  private coarseListeners = new Set<Listener<CoarseSlice>>();
-  private changeListeners = new Set<() => void>();
+  private updatedAt: number | null = null;
+  private changeListeners = new Set<Listener<StoreChange>>();
   private eventListeners = new Set<Listener<StoreEvent>>();
-  private doneTimers = new Map<string, unknown>();
-  private doneGenerations = new Map<string, string>();
-  private dismissedDone = new Map<string, string>();
-  private boardSuffixes = new Map<string, number>();
+  private view: StoreSnapshot;
+  private lastLifetime = 0;
+  private clearTimer?: { at: number; timer: unknown };
   constructor(
     private scheduler: Scheduler = nativeScheduler,
     settings: Partial<Settings> = {},
@@ -152,142 +169,164 @@ export class AgentStore {
       ...loadSettings(settingsStorage, defaultSettings),
       ...settings,
     };
+    this.view = this.project();
   }
-  snapshot(): StoreSnapshot {
+  // One roster for React and Pixi. Session counters and progress update the
+  // same cooks in place. They don't replace the roster or its waiting order.
+  snapshot = () => this.view;
+  get lastUpdateAt() {
+    return this.updatedAt;
+  }
+  private inScope(agent: Pick<AgentRecord, "workspaceId">) {
+    return this.scope === null || agent.workspaceId === this.scope.id;
+  }
+  private project(): StoreSnapshot {
+    let visible =
+      this.scope === null ? this.agents : new Map<string, ObservedAgent>();
+    const blocked: ObservedAgent[] = [];
+    let nextClear = Infinity,
+      hiddenDone = 0,
+      working = 0,
+      plated = 0,
+      unknown = 0,
+      blockedElsewhere = 0,
+      oldestBlockedAt: number | null = null;
+    for (const agent of this.agents.values()) {
+      if (agent.clearing && agent.clearing !== "cleared")
+        nextClear = Math.min(
+          nextClear,
+          agent.clearing.since + this.settings.doneTimeoutMs,
+        );
+      const waiting = agent.stateKnown !== false && agent.state === "blocked";
+      if (waiting)
+        oldestBlockedAt = Math.min(
+          oldestBlockedAt ?? Infinity,
+          enteredAt(agent),
+        );
+      if (!this.inScope(agent)) {
+        if (waiting) blockedElsewhere++;
+        continue;
+      }
+      if (agent.clearing === "cleared") {
+        hiddenDone++;
+        if (visible === this.agents) visible = new Map(this.agents);
+        visible.delete(agent.id);
+      } else if (visible !== this.agents) visible.set(agent.id, agent);
+      if (agent.stateKnown === false) unknown++;
+      else
+        switch (agent.state) {
+          case "working":
+            working++;
+            break;
+          case "blocked":
+            blocked.push(agent);
+            break;
+          case "done":
+            plated++;
+            break;
+          case "idle":
+          case "ended":
+            break;
+          default:
+            agent.state satisfies never;
+        }
+    }
+    this.scheduleClear(nextClear);
+    blocked.sort(
+      (a, b) =>
+        (a.stateEnteredAt === b.stateEnteredAt
+          ? 0
+          : enteredAt(a) - enteredAt(b)) || compareIds(a.id, b.id),
+    );
     return {
       agents: this.agents,
-      visibleAgents: this.visibleAgents(),
+      visibleAgents: visible,
+      blocked,
       board: this.board,
-      mode: this.mode,
       feedMode: this.feedMode,
-      sourceStatus: this.sourceStatus,
-      sourceDiagnostic: this.sourceDiagnostic,
-      disconnectReason: this.disconnectReason,
-      selectedId: this.selectedId,
-      settings: this.settings,
-      lastUpdateAt: this.lastUpdateAt,
-    };
-  }
-  coarse(): CoarseSlice {
-    const values = [...this.agents.values()],
-      scopedValues = values.filter(
-        (agent) =>
-          this.selectedWorkspaceId === null ||
-          agent.workspaceId === this.selectedWorkspaceId,
-      ),
-      visibleValues = [...this.visibleAgents().values()],
-      known = scopedValues.filter((agent) => agent.stateKnown !== false),
-      hiddenDone = scopedValues.filter((agent) =>
-        this.dismissedDone.has(agent.id),
-      ).length;
-    return {
-      board: this.board,
-      count: scopedValues.length,
-      visible: visibleValues.length,
+      count: visible.size + hiddenDone,
       hiddenDone,
-      working: known.filter((agent) => agent.targetState === "working").length,
-      blocked: visibleValues.filter(
-        (agent) =>
-          agent.stateKnown !== false && agent.targetState === "blocked",
-      ).length,
-      plated: known.filter((agent) => agent.targetState === "done").length,
-      unknown: scopedValues.filter((agent) => agent.stateKnown === false)
-        .length,
-      sourceCount: this.agents.size,
-      visibleCount: visibleValues.length,
-      clearedCount: this.dismissedDone.size,
-      done: visibleValues.filter((agent) => agent.targetState === "done")
-        .length,
-      blockedElsewhere: this.blockedElsewhereCount(),
+      working,
+      plated,
+      unknown,
+      blockedElsewhere,
+      oldestBlockedAt,
       mode: this.mode,
       sourceStatus: this.sourceStatus,
       sourceDiagnostic: this.sourceDiagnostic,
       disconnectReason: this.disconnectReason,
       selectedId: this.selectedId,
-      selectedWorkspaceId: this.selectedWorkspaceId,
-      selectedWorkspaceLabel: this.selectedWorkspaceLabel,
-      workspaceUnavailable: this.workspaceUnavailable,
+      scope: this.scope,
       workspaces: this.workspaces,
       settings: this.settings,
     };
   }
-  subscribe(listener: () => void) {
+  subscribe = (listener: Listener<StoreChange>) => {
     this.changeListeners.add(listener);
     return () => {
       this.changeListeners.delete(listener);
     };
-  }
-  subscribeCoarse(listener: Listener<CoarseSlice>) {
-    this.coarseListeners.add(listener);
-    return () => {
-      this.coarseListeners.delete(listener);
-    };
-  }
+  };
   onEvent(listener: Listener<StoreEvent>) {
     this.eventListeners.add(listener);
     return () => {
       this.eventListeners.delete(listener);
     };
   }
-  select(id: string | null) {
+  select(id: SelectionId | null) {
     if (this.selectedId === id) return;
     this.selectedId = id;
-    this.emitCoarse();
-    this.emitChange();
+    this.publish();
+  }
+  private workspace(id: string, label = id): StoreSnapshot["scope"] {
+    // A missing workspace may only retain a label seen for this same ID.
+    return (
+      this.workspaces.find((item) => item.id === id) ?? {
+        id,
+        label,
+        unavailable: true,
+      }
+    );
   }
   selectWorkspace(id: string | null) {
-    if (this.selectedWorkspaceId === id) return;
-    this.selectedWorkspaceId = id;
-    if (id === null) {
-      this.selectedWorkspaceLabel = null;
-      this.workspaceUnavailable = false;
-    } else {
-      const current = this.workspaces.find((item) => item.id === id);
-      this.selectedWorkspaceLabel =
-        current?.label ?? this.selectedWorkspaceLabel;
-      this.workspaceUnavailable = !current;
-    }
+    if ((this.scope?.id ?? null) === id) return;
+    this.scope = id === null ? null : this.workspace(id);
     this.pruneInvisibleSelection();
-    this.emitCoarse();
-    this.emitChange();
+    this.publish();
   }
   revealCleared() {
-    const count = this.dismissedDone.size;
+    let count = 0;
+    for (const agent of this.agents.values())
+      if (agent.clearing === "cleared" && this.inScope(agent)) {
+        agent.clearing = null;
+        count++;
+      }
     if (!count) return;
-    this.dismissedDone.clear();
     this.emitEvent({ type: "reveal", count });
-    this.emitCoarse();
-    this.emitChange();
+    this.publish();
   }
   setSettings(patch: Partial<Settings>) {
-    const oldDoneTimeoutMs = this.settings.doneTimeoutMs;
     this.settings = { ...this.settings, ...patch };
-    if (this.settings.doneTimeoutMs !== oldDoneTimeoutMs)
-      for (const machine of this.agents.values())
-        if (
-          machine.targetState === "done" &&
-          machine.clearAt !== null &&
-          this.doneTimers.has(machine.id)
-        ) {
-          machine.clearAt =
-            machine.clearAt - oldDoneTimeoutMs + this.settings.doneTimeoutMs;
-          this.armDone(
-            machine.id,
-            this.doneGenerations.get(machine.id) ?? machine.stateEnteredAt,
-            machine.clearAt,
-            Math.max(0, machine.clearAt - this.scheduler.now()),
-          );
-        }
     saveSettings(this.settingsStorage, this.settings);
-    this.emitCoarse();
-    this.emitChange();
+    this.publish();
   }
   setDisconnected(
     lastValidFrameAt = this.scheduler.now(),
     reason: ClientDisconnectReason = null,
+    failure?: SourceFailure,
   ) {
     this.recap.gap();
-    const nextReason = reason ?? this.disconnectReason;
+    const nextReason = failure
+      ? "sourceUnavailable"
+      : (reason ?? this.disconnectReason);
+    const sourceChanged =
+      failure &&
+      (this.sourceStatus !== failure.sourceStatus ||
+        this.sourceDiagnostic !== (failure.sourceDiagnostic ?? null));
+    if (failure) {
+      this.sourceStatus = failure.sourceStatus;
+      this.sourceDiagnostic = failure.sourceDiagnostic ?? null;
+    }
     let historyChanged = false;
     for (const [id, agent] of this.agents) {
       if (agent.history.at(-1)?.state !== "gap") {
@@ -301,329 +340,219 @@ export class AgentStore {
       }
     }
     if (
+      sourceChanged ||
       historyChanged ||
       this.mode !== "disconnected" ||
       this.disconnectReason !== nextReason
     ) {
       this.mode = "disconnected";
       this.disconnectReason = nextReason;
-      this.emitCoarse();
-      this.emitChange();
+      this.publish();
     }
-  }
-  lastUpdateSeconds(now = this.scheduler.now()) {
-    return this.lastUpdateAt
-      ? Math.max(0, Math.floor((now - this.lastUpdateAt) / 1000))
-      : 0;
   }
   apply(event: AgentStateEvent) {
     if (event.type === "heartbeat") return;
-    const before = this.coarse();
-    const recapRevision = this.recap.revision;
+    let change: StoreChange = { type: "kitchen" };
     const modeChanged =
       event.type === "snapshot" && event.mode !== this.feedMode;
     if (modeChanged) {
-      for (const id of this.agents.keys()) this.remove(id);
+      this.agents.clear();
       this.board = [];
-      this.boardSuffixes.clear();
       this.selectedId = null;
-      this.dismissedDone.clear();
+      this.scope = null;
     }
     this.feedMode = event.mode;
-    this.lastUpdateAt = this.scheduler.now();
-    this.recap.apply(event, this.lastUpdateAt);
+    this.updatedAt = this.scheduler.now();
+    this.recap.apply(event, this.updatedAt);
     if (event.type === "snapshot") {
+      const diagnostic = event.sourceDiagnostic ?? null;
+      let redraw =
+        this.mode !== event.mode ||
+        this.sourceStatus !== event.sourceStatus ||
+        this.sourceDiagnostic !== diagnostic;
       this.disconnectReason = null;
       this.sourceStatus = event.sourceStatus;
-      this.sourceDiagnostic = event.sourceDiagnostic ?? null;
-      this.syncWorkspaceCatalog(event.workspaces);
+      this.sourceDiagnostic = diagnostic;
+      const workspaces = event.workspaces ?? [];
+      if (!sameWorkspaces(this.workspaces, workspaces)) {
+        this.workspaces = workspaces;
+        if (this.scope)
+          this.scope = this.workspace(this.scope.id, this.scope.label);
+        redraw = true;
+      }
       const incoming = new Set(event.agents.map((agent) => agent.id));
       for (const id of this.agents.keys())
-        if (!incoming.has(id)) this.remove(id);
-      for (const agent of event.agents) this.upsert(agent);
-    } else if (event.operation === "upsert") this.upsert(event.agent);
+        if (!incoming.has(id)) {
+          this.remove(id);
+          redraw = true;
+        }
+      for (const agent of event.agents) {
+        if (this.upsert(agent, this.updatedAt).type !== "session")
+          redraw = true;
+      }
+      if (!redraw) change = { type: "session" };
+    } else if (event.operation === "upsert")
+      change = this.upsert(event.agent, this.updatedAt);
     else {
       this.remove(event.agentId);
     }
     this.pruneInvisibleSelection();
     this.mode =
-      this.agents.size + this.dismissedDone.size === 0 &&
+      this.agents.size === 0 &&
       event.mode === "live" &&
       this.sourceStatus === "connected"
         ? "empty"
         : event.mode;
-    this.emitChange();
-    if (
-      recapRevision !== this.recap.revision ||
-      !sameCoarse(before, this.coarse())
-    )
-      this.emitCoarse();
-  }
-  reconcileRendered(now = this.scheduler.now(), force = false) {
-    for (const machine of this.agents.values())
-      if (force || now - machine.transitionStartedAt >= 520)
-        machine.renderedState = machine.targetState;
+    this.publish(change);
   }
   destroy() {
-    for (const timer of this.doneTimers.values())
-      this.scheduler.clearTimeout(timer);
-    this.doneTimers.clear();
-    this.doneGenerations.clear();
-    this.dismissedDone.clear();
-    this.coarseListeners.clear();
+    this.scheduleClear(Infinity);
     this.changeListeners.clear();
     this.eventListeners.clear();
   }
-  private upsert(agent: AgentRecord) {
+  private upsert(agent: AgentRecord, now: number): StoreChange {
     const prior = this.agents.get(agent.id);
-    const now = this.scheduler.now();
-    const parsedEnteredAt = Date.parse(agent.stateEnteredAt),
-      enteredAt = Number.isFinite(parsedEnteredAt) ? parsedEnteredAt : now;
-    const dismissedGeneration = this.dismissedDone.get(agent.id);
-    const remainsDismissed =
-      agent.state === "done" &&
-      dismissedGeneration !== undefined &&
-      enteredAt <= Date.parse(dismissedGeneration);
-    if (!remainsDismissed) this.dismissedDone.delete(agent.id);
     if (agent.state === "ended") {
       this.end(agent, now);
-      return;
+      return { type: "kitchen" };
     }
-    const stateChanged = prior?.targetState !== agent.state,
-      provenanceChanged =
-        (prior?.stateKnown === false) !== (agent.stateKnown === false),
-      observedState = agent.stateKnown === false ? "unknown" : agent.state,
+    // Unknown records stay at prep regardless of the placeholder on the wire.
+    if (agent.stateKnown === false)
+      agent = { ...agent, state: "idle", progress: null };
+    const previous = prior?.history.at(-1);
+    // The visible workspace and waiting queue point to this same cook. A
+    // counter update changes neither membership nor ordering.
+    if (
+      prior &&
+      previous?.state !== "gap" &&
+      prior.state === agent.state &&
+      prior.stateKnown === agent.stateKnown &&
+      prior.stateEnteredAt === agent.stateEnteredAt &&
+      prior.name === agent.name &&
+      prior.paneId === agent.paneId &&
+      prior.agentKind === agent.agentKind &&
+      prior.workspaceId === agent.workspaceId &&
+      prior.workspace === agent.workspace
+    ) {
+      const redraw =
+        prior.progress !== agent.progress ||
+        prior.accentIndex !== agent.accentIndex;
+      Object.assign(prior, agent);
+      return redraw
+        ? { type: "station", agentId: agent.id }
+        : { type: "session" };
+    }
+    const stateChanged = prior?.state !== agent.state,
+      observedState = observationOf(agent),
+      stamp = enteredAt(agent),
+      newPeriod = stateChanged || stamp > prior.latestPeriodAt,
       observation: StatePeriod = { state: observedState, startedAt: now };
-    const initialHistory: readonly StatePeriod[] = [observation];
-    const sameStateReentered =
-      !stateChanged &&
-      prior !== undefined &&
-      Number.isFinite(parsedEnteredAt) &&
-      enteredAt > (prior.observedEnteredAt ?? Date.parse(prior.stateEnteredAt));
-    const newerDoneGeneration =
-      prior?.targetState === "done" &&
-      agent.state === "done" &&
-      sameStateReentered;
-    const history = prior
-      ? stateChanged || provenanceChanged || sameStateReentered
+    const history = !prior
+      ? [observation]
+      : newPeriod || previous?.state !== observedState
         ? [...prior.history, observation].slice(-HISTORY_LIMIT)
-        : prior.history.at(-1)?.state === "gap"
-          ? [...prior.history, observation].slice(-HISTORY_LIMIT)
-          : prior.history
-      : initialHistory;
+        : prior.history;
     const answerReceivedUntil =
-      prior?.targetState === "blocked" &&
-      prior.stateKnown !== false &&
-      prior.history.at(-1)?.state === "blocked" &&
+      previous?.state === "blocked" &&
       agent.state === "working" &&
       agent.stateKnown !== false
         ? now + 2_000
         : agent.state === "working"
           ? (prior?.answerReceivedUntil ?? null)
           : null;
-    const machine: AgentMachine = {
+    this.agents.set(agent.id, {
       ...agent,
-      targetState: agent.state,
-      renderedState: prior?.renderedState ?? agent.state,
-      transitionStartedAt:
-        stateChanged || newerDoneGeneration
-          ? now
-          : (prior?.transitionStartedAt ?? now),
-      clearAt:
-        agent.state === "done"
-          ? stateChanged || newerDoneGeneration
-            ? now + this.settings.doneTimeoutMs
-            : (prior?.clearAt ?? now + this.settings.doneTimeoutMs)
-          : null,
+      clearing: newPeriod
+        ? agent.state === "done"
+          ? { since: now }
+          : null
+        : prior.clearing,
       answerReceivedUntil,
-      observedEnteredAt: stateChanged
-        ? enteredAt
-        : Math.max(prior?.observedEnteredAt ?? -Infinity, enteredAt),
-      revision: (prior?.revision ?? 0) + 1,
+      latestPeriodAt: newPeriod ? stamp : prior.latestPeriodAt,
       history,
-    };
-    this.agents.set(agent.id, machine);
+    });
     if (stateChanged)
       this.emitEvent({
         type: "state",
         agentId: agent.id,
-        from: prior?.targetState,
+        from: prior?.state,
         to: agent.state,
       });
-    if (stateChanged || newerDoneGeneration) {
-      this.cancelDone(agent.id);
-      if (agent.state === "done")
-        this.armDone(
-          agent.id,
-          machine.stateEnteredAt,
-          machine.clearAt!,
-          this.settings.doneTimeoutMs,
-        );
-      else this.doneGenerations.delete(agent.id);
-    }
+    return { type: "kitchen" };
   }
-  private armDone(
-    id: string,
-    generation: string,
-    clearAt: number,
-    delay: number,
-  ) {
-    this.cancelDone(id);
-    this.doneGenerations.set(id, generation);
-    this.doneTimers.set(
-      id,
-      this.scheduler.setTimeout(() => {
-        const current = this.agents.get(id);
-        if (
-          current?.targetState !== "done" ||
-          this.doneGenerations.get(id) !== generation ||
-          current.clearAt !== clearAt
-        )
-          return;
-        this.doneTimers.delete(id);
-        this.dismissedDone.set(id, generation);
-        this.emitEvent({ type: "busser", agentId: id });
-        this.emitEvent({ type: "clear", agentId: id });
-        if (
-          this.selectedId === id &&
-          !this.board.some((entry) => entry.id === id)
-        )
-          this.selectedId = null;
-        this.emitChange();
-        this.emitCoarse();
-      }, delay),
+  // One wakeup for the whole kitchen, including cooks outside the current scope.
+  private scheduleClear(at: number) {
+    if ((this.clearTimer?.at ?? Infinity) === at) return;
+    if (this.clearTimer) this.scheduler.clearTimeout(this.clearTimer.timer);
+    this.clearTimer = undefined;
+    if (at === Infinity) return;
+    const timer = this.scheduler.setTimeout(
+      () => {
+        if (this.clearTimer?.timer !== timer) return;
+        this.clearTimer = undefined;
+        const cutoff =
+          Math.max(at, this.scheduler.now()) - this.settings.doneTimeoutMs;
+        const agentIds: string[] = [];
+        for (const agent of this.agents.values()) {
+          const pending = agent.clearing;
+          if (!pending || pending === "cleared" || pending.since > cutoff)
+            continue;
+          agent.clearing = "cleared";
+          if (this.selectedId === agent.id) this.selectedId = null;
+          if (this.inScope(agent)) agentIds.push(agent.id);
+        }
+        if (agentIds.length) this.emitEvent({ type: "cleared", agentIds });
+        this.publish();
+      },
+      Math.max(0, at - this.scheduler.now()),
     );
+    this.clearTimer = { at, timer };
   }
   private end(agent: AgentRecord, now: number) {
-    const prior = this.agents.get(agent.id),
-      existingIndex = lastBoardIndex(this.board, agent.id),
-      existing = existingIndex >= 0 ? this.board[existingIndex] : undefined;
+    const prior = this.agents.get(agent.id);
+    let existing: BoardEntry | undefined;
+    if (!prior)
+      for (const entry of this.board)
+        if (entry.sourceId === agent.id) existing = entry;
     this.remove(agent.id);
     const entry: BoardEntry = {
-      id: prior
-        ? this.nextBoardId(agent.id)
-        : (existing?.id ?? this.nextBoardId(agent.id)),
+      id: existing?.id ?? ++this.lastLifetime,
       sourceId: agent.id,
       name: agent.name,
       accentIndex: agent.accentIndex,
-      runtimeMs: agent.session.runtimeMs,
-      tickets: agent.session.tickets,
-      ticketsAvailable: agent.session.ticketsAvailable,
-      endedAt: prior ? now : (existing?.endedAt ?? now),
-      finalState: prior?.targetState ?? existing?.finalState ?? "ended",
+      session: agent.session,
+      endedAt: existing?.endedAt ?? now,
+      finalState: prior
+        ? observationOf(prior)
+        : (existing?.finalState ?? "ended"),
     };
-    if (existingIndex >= 0 && !prior)
-      this.board = this.board.map((item, index) =>
-        index === existingIndex ? entry : item,
-      );
-    else this.board = [...this.board, entry];
-    this.trimBoard();
-    this.emitEvent({ type: "ended", entry });
-  }
-  private trimBoard() {
-    if (this.board.length <= BOARD_LIMIT) return;
-    const evicted = this.board.slice(0, -BOARD_LIMIT);
-    this.board = this.board.slice(-BOARD_LIMIT);
-    if (
-      this.selectedId &&
-      evicted.some((entry) => entry.id === this.selectedId)
-    )
-      this.selectedId = null;
-    for (const sourceId of new Set(evicted.map((entry) => entry.sourceId)))
+    if (existing) {
+      this.board = this.board.map((item) => (item === existing ? entry : item));
+    } else {
       if (
-        !this.agents.has(sourceId) &&
-        !this.board.some((entry) => entry.sourceId === sourceId)
+        this.board.length === BOARD_LIMIT &&
+        this.board[0]?.id === this.selectedId
       )
-        this.boardSuffixes.delete(sourceId);
-  }
-  private nextBoardId(agentId: string) {
-    let suffix = this.boardSuffixes.get(agentId) ?? 0;
-    for (;;) {
-      const id = suffix === 0 ? agentId : `${agentId}:${suffix}`;
-      suffix++;
-      if (!this.board.some((entry) => entry.id === id)) {
-        this.boardSuffixes.set(agentId, suffix);
-        return id;
-      }
+        this.selectedId = null;
+      this.board = [...this.board, entry].slice(-BOARD_LIMIT);
     }
   }
   private remove(id: string) {
-    this.cancelDone(id);
-    this.dismissedDone.delete(id);
-    this.doneGenerations.delete(id);
-    if (this.agents.delete(id)) this.emitEvent({ type: "clear", agentId: id });
-    if (this.selectedId === id && !this.board.some((entry) => entry.id === id))
-      this.selectedId = null;
-  }
-  private blockedElsewhereCount() {
-    if (this.selectedWorkspaceId === null) return 0;
-    let count = 0;
-    for (const agent of this.agents.values())
-      if (
-        agent.targetState === "blocked" &&
-        agent.workspaceId !== this.selectedWorkspaceId
-      )
-        count++;
-    return count;
-  }
-  private syncWorkspaceCatalog(catalog: WorkspaceRecord[] | undefined) {
-    const next = catalog ?? [];
-    if (!sameWorkspaces(this.workspaces, next)) this.workspaces = next;
-    if (this.selectedWorkspaceId === null) {
-      this.workspaceUnavailable = false;
-      return;
-    }
-    const current = this.workspaces.find(
-      (item) => item.id === this.selectedWorkspaceId,
-    );
-    if (current) {
-      this.selectedWorkspaceLabel = current.label;
-      this.workspaceUnavailable = false;
-    } else this.workspaceUnavailable = true;
+    this.agents.delete(id);
+    if (this.selectedId === id) this.selectedId = null;
   }
   private pruneInvisibleSelection() {
-    if (this.selectedId === null || this.selectedWorkspaceId === null) return;
+    if (typeof this.selectedId !== "string" || this.scope === null) return;
     const agent = this.agents.get(this.selectedId);
-    if (agent && agent.workspaceId !== this.selectedWorkspaceId)
-      this.selectedId = null;
+    if (agent && agent.workspaceId !== this.scope.id) this.selectedId = null;
   }
-  private cancelDone(id: string) {
-    const timer = this.doneTimers.get(id);
-    if (timer !== undefined) this.scheduler.clearTimeout(timer);
-    this.doneTimers.delete(id);
-  }
-  private emitCoarse() {
-    const value = this.coarse();
-    for (const listener of this.coarseListeners) listener(value);
-  }
-  private emitChange() {
-    for (const listener of this.changeListeners) listener();
+  private publish(change: StoreChange = { type: "kitchen" }) {
+    if (change.type === "kitchen") this.view = this.project();
+    for (const listener of this.changeListeners) listener(change);
   }
   private emitEvent(event: StoreEvent) {
     for (const listener of this.eventListeners) listener(event);
   }
-  private visibleAgents() {
-    return new Map(
-      [...this.agents].filter(([id, agent]) => {
-        const dismissedGeneration = this.dismissedDone.get(id),
-          presented =
-            agent.targetState !== "done" ||
-            dismissedGeneration === undefined ||
-            Date.parse(agent.stateEnteredAt) > Date.parse(dismissedGeneration);
-        return (
-          presented &&
-          (this.selectedWorkspaceId === null ||
-            agent.workspaceId === this.selectedWorkspaceId)
-        );
-      }),
-    );
-  }
-}
-function lastBoardIndex(board: readonly BoardEntry[], agentId: string) {
-  for (let index = board.length - 1; index >= 0; index--) {
-    if (board[index]?.sourceId === agentId) return index;
-  }
-  return -1;
 }
 function sameWorkspaces(
   a: readonly WorkspaceRecord[],
@@ -636,32 +565,5 @@ function sameWorkspaces(
         (item, index) =>
           item.id === b[index]?.id && item.label === b[index]?.label,
       ))
-  );
-}
-function sameCoarse(a: CoarseSlice, b: CoarseSlice) {
-  return (
-    a.board === b.board &&
-    a.count === b.count &&
-    a.visible === b.visible &&
-    a.hiddenDone === b.hiddenDone &&
-    a.working === b.working &&
-    a.blocked === b.blocked &&
-    a.plated === b.plated &&
-    a.unknown === b.unknown &&
-    a.sourceCount === b.sourceCount &&
-    a.visibleCount === b.visibleCount &&
-    a.clearedCount === b.clearedCount &&
-    a.done === b.done &&
-    a.blockedElsewhere === b.blockedElsewhere &&
-    a.mode === b.mode &&
-    a.sourceStatus === b.sourceStatus &&
-    a.sourceDiagnostic === b.sourceDiagnostic &&
-    a.disconnectReason === b.disconnectReason &&
-    a.selectedId === b.selectedId &&
-    a.selectedWorkspaceId === b.selectedWorkspaceId &&
-    a.selectedWorkspaceLabel === b.selectedWorkspaceLabel &&
-    a.workspaceUnavailable === b.workspaceUnavailable &&
-    a.settings === b.settings &&
-    sameWorkspaces(a.workspaces, b.workspaces)
   );
 }

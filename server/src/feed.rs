@@ -1,367 +1,263 @@
-use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 use time::{SignedDuration, UtcDateTime};
-use tokio::sync::{broadcast, watch, Mutex, RwLock};
+use tokio::sync::{broadcast, Notify, OwnedRwLockWriteGuard, RwLock};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    adapter::{self, Normalizer},
+    adapter::{self, NormalizedSnapshot, Normalizer},
     demo,
     protocol::{
-        format_timestamp, AgentRecord, AgentStateEvent, AppMode, DeltaOperation, SourceDiagnostic,
-        SourceStatus, WorkspaceRecord, PROTOCOL_VERSION,
+        format_timestamp, AgentRecord, AgentState, AgentStateEvent, AppMode, DeltaOperation,
+        SourceDiagnostic, SourceStatus, WorkspaceRecord, PROTOCOL_VERSION,
     },
 };
 
+const CHANGE_CAPACITY: usize = 256;
+
 #[derive(Clone)]
 pub struct Feed {
-    inner: Arc<Inner>,
-}
-struct Inner {
-    state: RwLock<FeedState>,
-    pending: Mutex<HashMap<String, AgentRecord>>,
-    changes: broadcast::Sender<AgentStateEvent>,
-    health: watch::Sender<bool>,
+    inner: Arc<RwLock<FeedState>>,
 }
 
 struct FeedState {
     mode: AppMode,
     source_status: SourceStatus,
     source_diagnostic: Option<SourceDiagnostic>,
-    agents: HashMap<String, AgentRecord>,
+    agents: BTreeMap<String, AgentRecord>,
     workspaces: Option<Vec<WorkspaceRecord>>,
+    // Defer notifications only. Every snapshot reads the latest records.
+    pending: HashSet<String>,
+    changes: broadcast::Sender<AgentStateEvent>,
+}
+
+impl FeedState {
+    fn set_source_error(&mut self, error: &adapter::AdapterError, expected: AppMode) {
+        let status = error.source_status();
+        let diagnostic = error.source_diagnostic();
+        if self.mode != expected
+            || (self.source_status == status && self.source_diagnostic == diagnostic)
+        {
+            return;
+        }
+        self.source_status = status;
+        self.source_diagnostic = diagnostic;
+        self.send_snapshot();
+    }
+
+    fn apply_live(&mut self, snapshot: NormalizedSnapshot) {
+        let NormalizedSnapshot {
+            agents,
+            ended_ids,
+            workspaces,
+        } = snapshot;
+        let replace = self.mode == AppMode::Demo
+            || self.source_status != SourceStatus::Connected
+            || self.workspaces.as_deref().unwrap_or_default() != workspaces;
+        self.source_status = SourceStatus::Connected;
+        self.source_diagnostic = None;
+        self.end_live(&ended_ids);
+        if replace {
+            self.mode = AppMode::Live;
+            self.agents = agents.into_iter().map(|a| (a.id.clone(), a)).collect();
+            self.workspaces = Some(workspaces);
+            self.send_snapshot();
+        } else {
+            self.update_live(agents);
+        }
+    }
+
+    fn replace_demo(&mut self, agents: Vec<AgentRecord>) {
+        self.workspaces = Some(
+            agents
+                .iter()
+                .filter_map(|agent| {
+                    agent.workspace_id.as_ref().map(|id| WorkspaceRecord {
+                        id: id.clone(),
+                        label: agent.workspace.clone(),
+                    })
+                })
+                .collect(),
+        );
+        // The demo has at most twelve cooks and supplies its own ended records.
+        let mut missing = self.agents.keys().cloned().collect::<HashSet<_>>();
+        for agent in agents {
+            missing.remove(&agent.id);
+            self.publish(agent);
+        }
+        for agent_id in missing {
+            self.agents.remove(&agent_id);
+            self.delta(DeltaOperation::Remove { agent_id });
+        }
+    }
+
+    fn snapshot(&self) -> AgentStateEvent {
+        AgentStateEvent::Snapshot {
+            version: PROTOCOL_VERSION,
+            mode: self.mode.clone(),
+            source_status: self.source_status.clone(),
+            source_diagnostic: self.source_diagnostic.clone(),
+            agents: self.agents.values().cloned().collect(),
+            workspaces: self.workspaces.clone(),
+        }
+    }
+
+    fn send_snapshot(&mut self) {
+        self.pending.clear();
+        let _ = self.changes.send(self.snapshot());
+    }
+
+    fn delta(&self, operation: DeltaOperation) {
+        let _ = self.changes.send(AgentStateEvent::Delta {
+            version: PROTOCOL_VERSION,
+            mode: self.mode.clone(),
+            operation,
+        });
+    }
+
+    fn publish(&mut self, agent: AgentRecord) {
+        let pending = self.pending.remove(&agent.id);
+        if agent.state == AgentState::Ended {
+            if self.agents.remove(&agent.id).is_none() {
+                return;
+            }
+        } else {
+            if !pending && self.agents.get(&agent.id) == Some(&agent) {
+                return;
+            }
+            self.agents.insert(agent.id.clone(), agent.clone());
+        }
+        self.delta(DeltaOperation::upsert(agent));
+    }
+
+    fn update_live(&mut self, agents: Vec<AgentRecord>) {
+        let mut changed = Vec::new();
+        for agent in agents {
+            if let Some(prior) = self.agents.get_mut(&agent.id) {
+                if *prior == agent {
+                    continue;
+                }
+                // Only counters and progress may wait. Any remaining difference,
+                // including a new field on the record, reaches both views now.
+                prior.progress = agent.progress;
+                prior.session.clone_from(&agent.session);
+                if *prior == agent {
+                    self.pending.insert(agent.id);
+                    continue;
+                }
+            }
+            changed.push(agent.id.clone());
+            self.agents.insert(agent.id.clone(), agent);
+        }
+        self.announce(changed.iter());
+    }
+
+    fn end_live(&mut self, ids: &[String]) {
+        if ids.is_empty() {
+            return;
+        }
+        let stamp = now();
+        // Mark departures on the previous roster. Even a complete replacement
+        // fits the same frame budgets as the two validated Herdr snapshots.
+        for id in ids {
+            if let Some(agent) = self.agents.get_mut(id) {
+                agent.state = AgentState::Ended;
+                agent.state_entered_at.clone_from(&stamp);
+                agent.pane_id = None;
+                agent.progress = None;
+            }
+        }
+        self.announce(ids.iter());
+        for id in ids {
+            self.agents.remove(id);
+        }
+    }
+
+    fn announce<'a>(&mut self, ids: impl ExactSizeIterator<Item = &'a String>) {
+        // One poll can retire a roster and introduce its replacement.
+        // Keep each half within the buffer and publish broad changes together.
+        let count = ids.len();
+        if count >= CHANGE_CAPACITY / 2 || (count > 1 && count * 2 >= self.agents.len()) {
+            self.send_snapshot();
+            return;
+        }
+        for id in ids {
+            self.pending.remove(id);
+            if let Some(agent) = self.agents.get(id) {
+                self.delta(DeltaOperation::upsert(agent.clone()));
+            }
+        }
+    }
+
+    fn flush_metrics(&mut self) {
+        let ids = std::mem::take(&mut self.pending);
+        self.announce(ids.iter());
+    }
 }
 
 impl Feed {
+    fn new(mode: AppMode, agents: Vec<AgentRecord>, shutdown: CancellationToken) -> Self {
+        let inner = Arc::new(RwLock::new(FeedState {
+            source_status: match mode {
+                AppMode::Live => SourceStatus::Connected,
+                AppMode::Demo => SourceStatus::UnavailableSocket,
+            },
+            source_diagnostic: None,
+            mode,
+            agents: agents.into_iter().map(|a| (a.id.clone(), a)).collect(),
+            workspaces: None,
+            pending: HashSet::new(),
+            changes: broadcast::channel(CHANGE_CAPACITY).0,
+        }));
+        tokio::spawn(run_coalescer(Arc::downgrade(&inner), shutdown));
+        Self { inner }
+    }
+
     pub async fn start(
         path: PathBuf,
         probe_timeout: Duration,
         shutdown: CancellationToken,
     ) -> Self {
-        let (changes, _) = broadcast::channel(256);
-        let (health, _) = watch::channel(true);
-        let inner = Arc::new(Inner {
-            state: RwLock::new(FeedState {
-                mode: AppMode::Demo,
-                source_status: SourceStatus::UnavailableSocket,
-                source_diagnostic: None,
-                agents: HashMap::new(),
-                workspaces: None,
-            }),
-            pending: Mutex::new(HashMap::new()),
-            changes,
-            health,
-        });
-        let feed = Self { inner };
-        tokio::spawn(run_coalescer(Arc::downgrade(&feed.inner), shutdown.clone()));
-        let start_step =
-            parse_demo_start_step(std::env::var("HERDR_MISE_DEMO_START_STEP").ok().as_deref());
-        let started_at = UtcDateTime::now() - SignedDuration::seconds(start_step as i64);
-        feed.replace_demo(demo::agents(start_step, started_at))
-            .await;
+        let feed = Self::new(AppMode::Demo, vec![], shutdown.clone());
+        // Let HTTP and terminal input start immediately, but keep the first
+        // snapshot private until the bounded probe has a real result.
+        let first = feed.inner.clone().write_owned().await;
         tokio::spawn(run_startup_recovery(
             feed.clone(),
+            first,
             path,
             probe_timeout,
             shutdown,
-            started_at,
-            start_step + 1,
         ));
         feed
     }
 
     pub async fn fixed(mode: AppMode, agents: Vec<AgentRecord>) -> Self {
-        let (changes, _) = broadcast::channel(256);
-        let (health, _) = watch::channel(true);
-        let feed = Self {
-            inner: Arc::new(Inner {
-                state: RwLock::new(FeedState {
-                    source_status: if mode == AppMode::Live {
-                        SourceStatus::Connected
-                    } else {
-                        SourceStatus::UnavailableSocket
-                    },
-                    source_diagnostic: None,
-                    mode,
-                    agents: HashMap::new(),
-                    workspaces: None,
-                }),
-                pending: Mutex::new(HashMap::new()),
-                changes,
-                health,
-            }),
-        };
-        feed.replace(agents).await;
-        tokio::spawn(run_coalescer(
-            Arc::downgrade(&feed.inner),
-            CancellationToken::new(),
-        ));
-        feed
+        Self::new(mode, agents, CancellationToken::new())
     }
-    pub fn subscribe(&self) -> broadcast::Receiver<AgentStateEvent> {
-        self.inner.changes.subscribe()
-    }
-    pub fn subscribe_health(&self) -> watch::Receiver<bool> {
-        self.inner.health.subscribe()
-    }
+
     pub async fn snapshot(&self) -> AgentStateEvent {
-        let state = self.inner.state.read().await;
-        Self::snapshot_state(&state)
+        self.inner.read().await.snapshot()
     }
-    #[cfg(test)]
-    pub(crate) async fn apply_normalized_for_test(&self, snapshot: adapter::NormalizedSnapshot) {
-        self.apply_live_coalesced(snapshot.agents, snapshot.ended_ids, snapshot.workspaces)
-            .await;
-    }
+
     /// The cursor and snapshot share a read lock: no queued event predates it.
     pub async fn subscribe_snapshot(
         &self,
     ) -> (broadcast::Receiver<AgentStateEvent>, AgentStateEvent) {
-        let state = self.inner.state.read().await;
-        (self.subscribe(), Self::snapshot_state(&state))
-    }
-    fn snapshot_state(state: &FeedState) -> AgentStateEvent {
-        let mut agents = state.agents.values().cloned().collect::<Vec<_>>();
-        agents.sort_by(|a, b| a.id.cmp(&b.id));
-        AgentStateEvent::Snapshot {
-            version: PROTOCOL_VERSION,
-            mode: state.mode.clone(),
-            source_status: state.source_status.clone(),
-            source_diagnostic: state.source_diagnostic.clone(),
-            agents,
-            workspaces: state.workspaces.clone(),
-        }
-    }
-    pub async fn publish(&self, agent: AgentRecord) {
-        self.reconcile(vec![agent], false).await;
-    }
-    pub async fn publish_high_frequency(&self, agent: AgentRecord) {
-        self.inner
-            .pending
-            .lock()
-            .await
-            .insert(agent.id.clone(), agent);
+        let state = self.inner.read().await;
+        (state.changes.subscribe(), state.snapshot())
     }
 
-    async fn replace(&self, agents: Vec<AgentRecord>) {
-        self.reconcile(agents, true).await;
+    pub async fn publish(&self, agent: AgentRecord) {
+        self.inner.write().await.publish(agent);
     }
-    #[cfg(test)]
-    async fn apply_live(&self, agents: Vec<AgentRecord>, ended_ids: Vec<String>) {
-        self.apply_live_coalesced(agents, ended_ids, vec![]).await;
-    }
-    async fn transition_to_live(
-        &self,
-        agents: Vec<AgentRecord>,
-        ended_ids: Vec<String>,
-        workspaces: Vec<WorkspaceRecord>,
-    ) {
-        {
-            let mut pending = self.inner.pending.lock().await;
-            let mut state = self.inner.state.write().await;
-            pending.clear();
-            Self::end_ids(&self.inner.changes, &mut pending, &mut state, ended_ids);
-            state.mode = AppMode::Live;
-            state.source_status = SourceStatus::Connected;
-            state.source_diagnostic = None;
-            state.agents = agents
-                .into_iter()
-                .map(|agent| (agent.id.clone(), agent))
-                .collect();
-            state.workspaces = Some(workspaces.clone());
-            let mut agents = state.agents.values().cloned().collect::<Vec<_>>();
-            agents.sort_by(|a, b| a.id.cmp(&b.id));
-            let event = AgentStateEvent::Snapshot {
-                version: PROTOCOL_VERSION,
-                mode: AppMode::Live,
-                source_status: SourceStatus::Connected,
-                source_diagnostic: None,
-                agents,
-                workspaces: Some(workspaces),
-            };
-            let _ = self.inner.changes.send(event);
-        }
-    }
-    async fn set_source_error(&self, error: &adapter::AdapterError, expected: AppMode) {
-        let source_status = error.source_status();
-        let source_diagnostic = error.source_diagnostic();
-        {
-            let mut state = self.inner.state.write().await;
-            if state.mode != expected
-                || (state.source_status == source_status
-                    && state.source_diagnostic == source_diagnostic)
-            {
-                return;
-            }
-            state.source_status = source_status.clone();
-            state.source_diagnostic = source_diagnostic.clone();
-            let mut agents = state.agents.values().cloned().collect::<Vec<_>>();
-            agents.sort_by(|a, b| a.id.cmp(&b.id));
-            let event = AgentStateEvent::Snapshot {
-                version: PROTOCOL_VERSION,
-                mode: expected,
-                source_status,
-                source_diagnostic,
-                agents,
-                workspaces: state.workspaces.clone(),
-            };
-            let _ = self.inner.changes.send(event);
-        }
-    }
-    async fn apply_live_coalesced(
-        &self,
-        agents: Vec<AgentRecord>,
-        ended_ids: Vec<String>,
-        workspaces: Vec<WorkspaceRecord>,
-    ) {
-        {
-            let mut pending = self.inner.pending.lock().await;
-            let mut state = self.inner.state.write().await;
-            if state.workspaces.as_deref().unwrap_or_default() == workspaces {
-                drop(state);
-                drop(pending);
-            } else {
-                pending.clear();
-                Self::end_ids(&self.inner.changes, &mut pending, &mut state, ended_ids);
-                state.agents = agents
-                    .into_iter()
-                    .map(|agent| (agent.id.clone(), agent))
-                    .collect();
-                state.workspaces = Some(workspaces);
-                let event = Self::snapshot_state(&state);
-                let _ = self.inner.changes.send(event);
-                return;
-            }
-        }
-        {
-            let mut pending = self.inner.pending.lock().await;
-            let mut state = self.inner.state.write().await;
-            for agent in agents {
-                let transition = state.agents.get(&agent.id).is_none_or(|prior| {
-                    prior.state != agent.state
-                        || prior.state_entered_at != agent.state_entered_at
-                        || prior.pane_id != agent.pane_id
-                        || prior.agent_kind != agent.agent_kind
-                        || prior.workspace_id != agent.workspace_id
-                        || prior.workspace != agent.workspace
-                });
-                if transition {
-                    pending.remove(&agent.id);
-                    state.agents.insert(agent.id.clone(), agent.clone());
-                    let _ = self.inner.changes.send(AgentStateEvent::Delta {
-                        version: PROTOCOL_VERSION,
-                        mode: state.mode.clone(),
-                        operation: DeltaOperation::Upsert,
-                        agent: Some(agent),
-                        agent_id: None,
-                    });
-                } else {
-                    pending.insert(agent.id.clone(), agent);
-                }
-            }
-            Self::end_ids(&self.inner.changes, &mut pending, &mut state, ended_ids);
-        }
-    }
-    fn end_ids(
-        changes: &broadcast::Sender<AgentStateEvent>,
-        pending: &mut HashMap<String, AgentRecord>,
-        state: &mut FeedState,
-        ended_ids: Vec<String>,
-    ) {
-        let mode = state.mode.clone();
-        let stamp = now();
-        for id in ended_ids {
-            pending.remove(&id);
-            let Some(mut agent) = state.agents.remove(&id) else {
-                continue;
-            };
-            agent.state = crate::protocol::AgentState::Ended;
-            agent.state_entered_at = stamp.clone();
-            agent.progress = None;
-            let _ = changes.send(AgentStateEvent::Delta {
-                version: PROTOCOL_VERSION,
-                mode: mode.clone(),
-                operation: DeltaOperation::Upsert,
-                agent: Some(agent),
-                agent_id: None,
-            });
-        }
-    }
-    async fn replace_demo(&self, agents: Vec<AgentRecord>) {
-        let workspaces = agents
-            .iter()
-            .filter_map(|agent| {
-                agent.workspace_id.as_ref().map(|id| WorkspaceRecord {
-                    id: id.clone(),
-                    label: agent.workspace.clone(),
-                })
-            })
-            .collect();
-        let (ended, active): (Vec<_>, Vec<_>) = agents
-            .into_iter()
-            .partition(|agent| agent.state == crate::protocol::AgentState::Ended);
-        let mut state = self.inner.state.write().await;
-        state.workspaces = Some(workspaces);
-        if !ended.is_empty() {
-            let mode = state.mode.clone();
-            for agent in ended {
-                if state.agents.remove(&agent.id).is_some() {
-                    let _ = self.inner.changes.send(AgentStateEvent::Delta {
-                        version: PROTOCOL_VERSION,
-                        mode: mode.clone(),
-                        operation: DeltaOperation::Upsert,
-                        agent: Some(agent),
-                        agent_id: None,
-                    });
-                }
-            }
-        }
-        self.reconcile_state(&mut state, active, true);
-    }
-    async fn reconcile(&self, incoming: Vec<AgentRecord>, authoritative: bool) {
-        let mut state = self.inner.state.write().await;
-        self.reconcile_state(&mut state, incoming, authoritative);
-    }
-    fn reconcile_state(
-        &self,
-        state: &mut FeedState,
-        incoming: Vec<AgentRecord>,
-        authoritative: bool,
-    ) {
-        let mode = state.mode.clone();
-        let incoming_ids = incoming
-            .iter()
-            .map(|a| a.id.clone())
-            .collect::<std::collections::HashSet<_>>();
-        for agent in incoming {
-            if state.agents.get(&agent.id) != Some(&agent) {
-                state.agents.insert(agent.id.clone(), agent.clone());
-                let _ = self.inner.changes.send(AgentStateEvent::Delta {
-                    version: PROTOCOL_VERSION,
-                    mode: mode.clone(),
-                    operation: DeltaOperation::Upsert,
-                    agent: Some(agent),
-                    agent_id: None,
-                });
-            }
-        }
-        if authoritative {
-            let removed = state
-                .agents
-                .keys()
-                .filter(|id| !incoming_ids.contains(*id))
-                .cloned()
-                .collect::<Vec<_>>();
-            for id in removed {
-                state.agents.remove(&id);
-                let _ = self.inner.changes.send(AgentStateEvent::Delta {
-                    version: PROTOCOL_VERSION,
-                    mode: mode.clone(),
-                    operation: DeltaOperation::Remove,
-                    agent: None,
-                    agent_id: Some(id),
-                });
-            }
-        }
+
+    pub(crate) async fn apply_live(&self, snapshot: NormalizedSnapshot) {
+        self.inner.write().await.apply_live(snapshot);
     }
 }
 
@@ -377,12 +273,15 @@ fn parse_demo_start_step(value: Option<&str>) -> u64 {
 
 async fn run_startup_recovery(
     feed: Feed,
+    first: OwnedRwLockWriteGuard<FeedState>,
     path: PathBuf,
     probe_timeout: Duration,
     shutdown: CancellationToken,
-    started_at: UtcDateTime,
-    mut step: u64,
 ) {
+    let mut first = Some(first);
+    let mut step =
+        parse_demo_start_step(std::env::var("HERDR_MISE_DEMO_START_STEP").ok().as_deref());
+    let started_at = UtcDateTime::now() - SignedDuration::seconds(step as i64);
     let mut normalizer = Normalizer::default();
     let mut backoff = RETRY_INITIAL;
     let mut demo_tick = tokio::time::interval(Duration::from_secs(1));
@@ -394,14 +293,24 @@ async fn run_startup_recovery(
             _ = shutdown.cancelled() => return,
             result = attempt => result.and_then(|raw| normalizer.normalize_snapshot_value(raw, &now())),
         };
-        match result {
-            Ok(snapshot) => {
-                feed.transition_to_live(snapshot.agents, snapshot.ended_ids, snapshot.workspaces)
-                    .await;
-                tokio::spawn(run_live(feed, path, normalizer, shutdown));
-                return;
+        {
+            let mut state = match first.take() {
+                Some(initial) => initial,
+                None => feed.inner.clone().write_owned().await,
+            };
+            match result {
+                Ok(snapshot) => {
+                    state.apply_live(snapshot);
+                    break;
+                }
+                Err(error) => {
+                    if state.workspaces.is_none() {
+                        state.replace_demo(demo::agents(step, started_at));
+                        step += 1;
+                    }
+                    state.set_source_error(&error, AppMode::Demo);
+                }
             }
-            Err(error) => feed.set_source_error(&error, AppMode::Demo).await,
         }
         let delay = tokio::time::sleep(backoff);
         tokio::pin!(delay);
@@ -410,36 +319,28 @@ async fn run_startup_recovery(
                 _ = shutdown.cancelled() => return,
                 _ = &mut delay => break,
                 _ = demo_tick.tick() => {
-                    feed.replace_demo(demo::agents(step, started_at)).await;
+                    feed.inner.write().await.replace_demo(demo::agents(step, started_at));
                     step += 1;
                 }
             }
         }
         backoff = std::cmp::min(backoff.saturating_mul(2), RETRY_MAX);
     }
+    run_live(feed, path, normalizer, shutdown).await;
 }
 
-async fn run_coalescer(inner: std::sync::Weak<Inner>, shutdown: CancellationToken) {
-    // Progress-like sources are intentionally stricter than the four-Hz ceiling so a
-    // full twelve-record roster remains beneath the steady wire budget.
+async fn run_coalescer(inner: std::sync::Weak<RwLock<FeedState>>, shutdown: CancellationToken) {
+    // 12 active cooks need a slower cadence than the 4 Hz limit to stay below 5 KB/s.
     let mut interval = tokio::time::interval(Duration::from_millis(1_250));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     interval.tick().await;
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => return,
             _ = interval.tick() => {},
         }
-        let Some(inner) = inner.upgrade() else {
-            return;
-        };
-        let feed = Feed { inner };
-        let mut pending = feed.inner.pending.lock().await;
-        let records = pending.drain().map(|(_, agent)| agent).collect::<Vec<_>>();
-        if !records.is_empty() {
-            // Keep lock order pending -> state so an urgent transition cannot
-            // be overwritten by an already-drained progress update.
-            feed.reconcile(records, false).await;
-        }
+        let Some(inner) = inner.upgrade() else { return };
+        inner.write().await.flush_metrics();
     }
 }
 
@@ -449,14 +350,18 @@ async fn run_live(
     mut normalizer: Normalizer,
     shutdown: CancellationToken,
 ) {
-    let (wake_tx, mut wake_rx) = tokio::sync::mpsc::channel(16);
-    tokio::spawn(watch_events(path.clone(), wake_tx, shutdown.clone()));
+    let wake = Arc::new(Notify::new());
+    tokio::spawn(watch_events(path.clone(), wake.clone(), shutdown.clone()));
     let mut interval = tokio::time::interval(Duration::from_secs(1));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    interval.tick().await;
     let mut failures = 0_u8;
-    let mut reconnecting = false;
     loop {
-        tokio::select! { _=shutdown.cancelled()=>break, _=interval.tick()=>{}, event=wake_rx.recv()=>if event.is_none(){break} }
-        while wake_rx.try_recv().is_ok() {}
+        tokio::select! {
+            _ = shutdown.cancelled() => return,
+            _ = interval.tick() => {},
+            _ = wake.notified() => {},
+        }
         let result = tokio::select! {
             _ = shutdown.cancelled() => return,
             result = adapter::fetch_snapshot(&path, Duration::from_secs(2)) => {
@@ -466,70 +371,46 @@ async fn run_live(
         match result {
             Ok(snapshot) => {
                 failures = 0;
-                if reconnecting {
-                    feed.transition_to_live(
-                        snapshot.agents,
-                        snapshot.ended_ids,
-                        snapshot.workspaces,
-                    )
-                    .await;
-                    reconnecting = false;
-                } else {
-                    // Preserve observed state transitions immediately; only
-                    // same-state metrics wait for the bounded coalescer.
-                    feed.apply_live_coalesced(
-                        snapshot.agents,
-                        snapshot.ended_ids,
-                        snapshot.workspaces,
-                    )
-                    .await;
-                }
-                if !*feed.inner.health.borrow() {
-                    // send() fails without storing when every receiver is gone,
-                    // and all receivers live in already-closed connection
-                    // handlers at this point; send_replace stores regardless.
-                    feed.inner.health.send_replace(true);
-                }
+                feed.apply_live(snapshot).await;
             }
             Err(error) => {
                 failures = failures.saturating_add(1);
-                if failures >= 3 && *feed.inner.health.borrow() {
-                    reconnecting = true;
-                    feed.set_source_error(&error, AppMode::Live).await;
-                    feed.inner.health.send_replace(false);
+                if failures >= 3 {
+                    feed.inner
+                        .write()
+                        .await
+                        .set_source_error(&error, AppMode::Live);
                 }
             }
         }
     }
 }
 
-async fn watch_events(
-    path: PathBuf,
-    wake: tokio::sync::mpsc::Sender<()>,
-    shutdown: CancellationToken,
-) {
+async fn watch_events(path: PathBuf, wake: Arc<Notify>, shutdown: CancellationToken) {
     loop {
-        if shutdown.is_cancelled() {
-            break;
-        }
-        match adapter::subscribe_events(&path, Duration::from_secs(2)).await {
-            Ok(mut events) => loop {
+        let subscription = tokio::select! {
+            _ = shutdown.cancelled() => return,
+            result = adapter::subscribe_events(&path, Duration::from_secs(2)) => result,
+        };
+        if let Ok(mut events) = subscription {
+            // Events are hints. Only a fresh snapshot can change the roster.
+            loop {
                 tokio::select! {
-                    _=shutdown.cancelled()=>return,
-                    event=events.next(Duration::from_secs(30))=>match event {
-                        Ok(value)=>{ let _=adapter::decode_event(value); if wake.send(()).await.is_err(){return} },
-                        Err(adapter::AdapterError::Timeout)=>continue,
-                        Err(_)=>break,
+                    _ = shutdown.cancelled() => return,
+                    event = events.next() => match event {
+                        Ok(()) => wake.notify_one(),
+                        Err(_) => break,
                     }
                 }
-            },
-            Err(_) => tokio::select! {
-                _ = shutdown.cancelled() => return,
-                _ = tokio::time::sleep(Duration::from_millis(500)) => {},
-            },
+            }
+        }
+        tokio::select! {
+            _ = shutdown.cancelled() => return,
+            _ = tokio::time::sleep(Duration::from_millis(500)) => {},
         }
     }
 }
+
 fn now() -> String {
     format_timestamp(UtcDateTime::now())
 }
@@ -537,41 +418,90 @@ fn now() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn update(agent: AgentRecord) -> NormalizedSnapshot {
+        NormalizedSnapshot {
+            agents: vec![agent],
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_progress_cannot_overwrite_an_update_or_cross_a_source_gap() {
+        for disconnect in [false, true] {
+            let feed = Feed::fixed(AppMode::Live, vec![record(0.0)]).await;
+            let (mut changes, _) = feed.subscribe_snapshot().await;
+            feed.apply_live(update(record(0.2))).await;
+            if disconnect {
+                feed.inner
+                    .write()
+                    .await
+                    .set_source_error(&adapter::AdapterError::Timeout, AppMode::Live);
+            } else {
+                let mut blocked = record(0.3);
+                blocked.state = AgentState::Blocked;
+                feed.publish(blocked).await;
+            }
+            changes.try_recv().unwrap();
+            tokio::time::sleep(Duration::from_millis(1_400)).await;
+            assert!(
+                changes.try_recv().is_err(),
+                "stale progress after disconnect={disconnect}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn knowledge_of_a_state_is_not_a_progress_update() {
+        let mut agent = record(0.0);
+        agent.state = AgentState::Idle;
+        agent.state_known = Some(false);
+        let feed = Feed::fixed(AppMode::Live, vec![agent.clone()]).await;
+        let (mut changes, _) = feed.subscribe_snapshot().await;
+        agent.state_known = Some(true);
+        feed.apply_live(update(agent)).await;
+        assert!(
+            changes.try_recv().is_ok(),
+            "known state must arrive immediately"
+        );
+    }
+
     #[tokio::test]
     async fn observed_blocked_transitions_bypass_metric_coalescing() {
         let feed = Feed::fixed(AppMode::Live, vec![record(0.0)]).await;
-        let mut changes = feed.subscribe();
+        let (mut changes, _) = feed.subscribe_snapshot().await;
         let mut blocked = record(0.2);
         blocked.state = crate::protocol::AgentState::Blocked;
-        feed.apply_live_coalesced(vec![blocked.clone()], vec![], vec![])
-            .await;
+        feed.apply_live(update(blocked.clone())).await;
         assert!(
-            matches!(changes.try_recv().unwrap(), AgentStateEvent::Delta { agent: Some(agent), .. } if agent.state == crate::protocol::AgentState::Blocked)
+            matches!(changes.try_recv().unwrap(), AgentStateEvent::Delta { operation: DeltaOperation::Upsert { agent }, .. } if agent.state == crate::protocol::AgentState::Blocked)
         );
-        feed.apply_live_coalesced(vec![record(0.3)], vec![], vec![])
-            .await;
+        feed.apply_live(update(record(0.3))).await;
         assert!(
-            matches!(changes.try_recv().unwrap(), AgentStateEvent::Delta { agent: Some(agent), .. } if agent.state == crate::protocol::AgentState::Working)
+            matches!(changes.try_recv().unwrap(), AgentStateEvent::Delta { operation: DeltaOperation::Upsert { agent }, .. } if agent.state == crate::protocol::AgentState::Working)
         );
     }
     #[tokio::test]
     async fn workspace_scope_catalog_changes_publish_one_full_snapshot() {
         let feed = Feed::fixed(AppMode::Live, vec![record(0.0)]).await;
-        let mut changes = feed.subscribe();
+        let (mut changes, _) = feed.subscribe_snapshot().await;
         let first = vec![WorkspaceRecord {
             id: "ws-1".into(),
             label: "one".into(),
         }];
         let mut table = AgentTable::default();
         table.apply(feed.snapshot().await);
-        feed.apply_live_coalesced(vec![], vec!["a".into()], first.clone())
-            .await;
+        feed.apply_live(NormalizedSnapshot {
+            agents: vec![],
+            ended_ids: vec!["a".into()],
+            workspaces: first.clone(),
+        })
+        .await;
         table.apply(changes.recv().await.unwrap());
         assert!(
             matches!(changes.recv().await.unwrap(), AgentStateEvent::Snapshot { agents, workspaces: Some(ref value), .. } if agents.is_empty() && value == &first)
         );
         assert!(
-            matches!(table.board(), [entry] if entry.id == "a" && entry.final_state == AgentState::Working)
+            matches!(table.board(), [entry] if entry.id == "a" && entry.final_state == Some(AgentState::Working))
         );
         assert!(changes.try_recv().is_err());
 
@@ -579,16 +509,24 @@ mod tests {
             id: "ws-1".into(),
             label: "renamed".into(),
         }];
-        feed.apply_live_coalesced(vec![record(0.2)], vec![], renamed.clone())
-            .await;
+        feed.apply_live(NormalizedSnapshot {
+            agents: vec![record(0.2)],
+            ended_ids: vec![],
+            workspaces: renamed.clone(),
+        })
+        .await;
         assert!(
             matches!(changes.recv().await.unwrap(), AgentStateEvent::Snapshot { workspaces: Some(ref value), .. } if value == &renamed)
         );
 
         let mut blocked = record(0.3);
         blocked.state = AgentState::Blocked;
-        feed.apply_live_coalesced(vec![blocked], vec![], renamed)
-            .await;
+        feed.apply_live(NormalizedSnapshot {
+            agents: vec![blocked],
+            ended_ids: vec![],
+            workspaces: renamed,
+        })
+        .await;
         assert!(matches!(
             changes.recv().await.unwrap(),
             AgentStateEvent::Delta { .. }
@@ -597,13 +535,13 @@ mod tests {
     #[tokio::test]
     async fn workspace_identity_changes_bypass_metric_coalescing() {
         let feed = Feed::fixed(AppMode::Live, vec![record(0.0)]).await;
-        let mut changes = feed.subscribe();
+        let (mut changes, _) = feed.subscribe_snapshot().await;
         let mut moved = record(0.2);
         moved.workspace_id = Some("workspace-b".into());
-        feed.apply_live_coalesced(vec![moved], vec![], vec![]).await;
+        feed.apply_live(update(moved)).await;
         assert!(matches!(
             changes.try_recv().unwrap(),
-            AgentStateEvent::Delta { agent: Some(agent), .. }
+            AgentStateEvent::Delta { operation: DeltaOperation::Upsert { agent }, .. }
                 if agent.workspace_id.as_deref() == Some("workspace-b")
         ));
     }
@@ -615,7 +553,10 @@ mod tests {
         replacement.workspace_id = Some("workspace-b".into());
         replacement.workspace = "Workspace B".into();
 
-        feed.replace_demo(vec![replacement.clone()]).await;
+        feed.inner
+            .write()
+            .await
+            .replace_demo(vec![replacement.clone()]);
 
         assert!(matches!(
             feed.snapshot().await,
@@ -630,37 +571,42 @@ mod tests {
     #[tokio::test]
     async fn observed_timestamp_refresh_bypasses_metric_coalescing() {
         let feed = Feed::fixed(AppMode::Live, vec![record(0.0)]).await;
-        let mut changes = feed.subscribe();
-        feed.apply_live_coalesced(vec![record(0.2)], vec![], vec![])
-            .await;
+        let (mut changes, _) = feed.subscribe_snapshot().await;
+        feed.apply_live(update(record(0.2))).await;
         assert!(changes.try_recv().is_err());
 
         let mut reentered = record(0.3);
         reentered.state_entered_at = "2026-07-31T00:00:01Z".into();
-        feed.apply_live_coalesced(vec![reentered], vec![], vec![])
-            .await;
+        feed.apply_live(update(reentered)).await;
         assert!(matches!(
             changes.try_recv().unwrap(),
-            AgentStateEvent::Delta { agent: Some(agent), .. }
+            AgentStateEvent::Delta { operation: DeltaOperation::Upsert { agent }, .. }
                 if agent.state_entered_at == "2026-07-31T00:00:01Z"
         ));
-        assert!(!feed.inner.pending.lock().await.contains_key("a"));
+        assert!(!feed.inner.read().await.pending.contains("a"));
     }
     #[tokio::test]
-    async fn agent_kind_changes_bypass_metric_coalescing() {
+    async fn only_session_and_progress_may_wait() {
         let feed = Feed::fixed(AppMode::Live, vec![record(0.0)]).await;
-        let mut changes = feed.subscribe();
-        let mut changed = record(0.1);
-        changed.agent_kind = Some("codex".into());
-        feed.apply_live_coalesced(vec![changed], vec![], vec![])
-            .await;
-        assert!(matches!(
-            changes.try_recv().unwrap(),
-            AgentStateEvent::Delta {
-                agent: Some(agent),
-                ..
-            } if agent.agent_kind.as_deref() == Some("codex")
-        ));
+        let (mut changes, _) = feed.subscribe_snapshot().await;
+        let mut agent = record(0.1);
+        agent.session.runtime_ms = 2000;
+        feed.apply_live(update(agent.clone())).await;
+        assert!(changes.is_empty());
+        for change in [
+            |a: &mut AgentRecord| a.agent_kind = Some("codex".into()),
+            |a: &mut AgentRecord| a.pane_id = Some("p-2".into()),
+            |a: &mut AgentRecord| a.accent_index = 2,
+            |a: &mut AgentRecord| a.model = "another".into(),
+        ] {
+            change(&mut agent);
+            feed.apply_live(update(agent.clone())).await;
+            assert!(matches!(
+                changes.try_recv().unwrap(),
+                AgentStateEvent::Delta { operation: DeltaOperation::Upsert { agent: actual }, .. }
+                    if *actual == agent
+            ));
+        }
     }
     #[tokio::test]
     async fn cross_workspace_move_preserves_continuity() {
@@ -692,16 +638,20 @@ mod tests {
         assert!(moved_agent.session.runtime_ms > initial.session.runtime_ms);
 
         let feed = Feed::fixed(AppMode::Live, vec![initial]).await;
-        let mut changes = feed.subscribe();
+        let (mut changes, _) = feed.subscribe_snapshot().await;
         let mut table = AgentTable::default();
         table.apply(feed.snapshot().await);
         let mut selected = Some("fictional-terminal-20".into());
-        feed.apply_live_coalesced(moved.agents.clone(), moved.ended_ids.clone(), vec![])
-            .await;
+        feed.apply_live(NormalizedSnapshot {
+            agents: moved.agents.clone(),
+            ended_ids: moved.ended_ids.clone(),
+            workspaces: vec![],
+        })
+        .await;
         let event = changes.try_recv().expect("move must bypass coalescing");
         assert!(matches!(
             &event,
-            AgentStateEvent::Delta { agent: Some(agent), .. }
+            AgentStateEvent::Delta { operation: DeltaOperation::Upsert { agent }, .. }
                 if agent.state != AgentState::Ended
                     && agent.pane_id.as_deref() == Some("fictional-pane-20-moved")
         ));
@@ -722,7 +672,7 @@ mod tests {
         assert!(crate::tui::scene::tests::text(&wide_kitchen).contains("Example Pantry"));
         // The coalesced move is a delta; the subsequent catalog snapshot makes
         // the destination scope available without changing terminal identity.
-        feed.apply_normalized_for_test(moved).await;
+        feed.apply_live(moved).await;
         table.apply(changes.try_recv().expect("workspace catalog snapshot"));
         let render_scope = |width, height, scope: &Scope| {
             let mut terminal =
@@ -730,20 +680,12 @@ mod tests {
             let mut hits = Vec::new();
             terminal
                 .draw(|frame| {
-                    hits = crate::tui::scene::draw_view_scoped_with_hits(
+                    hits = crate::tui::scene::tests::draw_scoped_fixture(
                         frame,
                         &table,
-                        None,
-                        time::macros::utc_datetime!(2026-08-13 12:00:01),
-                        0,
-                        crate::tui::canvas::ColorMode::Xterm256,
-                        true,
                         selected.as_deref(),
-                        0,
-                        crate::tui::SceneView::Kitchen,
-                        false,
-                        false,
                         scope,
+                        time::macros::utc_datetime!(2026-08-13 12:00:01),
                     )
                 })
                 .unwrap();
@@ -791,14 +733,6 @@ mod tests {
         let freezer = crate::tui::scene::tests::render_freezer(&table, 80, 24);
         assert!(crate::tui::scene::tests::text(&freezer).contains("FREEZER EMPTY"));
         assert!(changes.try_recv().is_err());
-
-        assert_eq!(
-            decode_event(
-                serde_json::json!({"event":"pane.moved","data":{"pane_id":"fictional-pane-20"}})
-            )
-            .unwrap(),
-            AdapterEvent::Structural
-        );
     }
     #[tokio::test]
     async fn resnapshot_cursor_cannot_replay_old_queued_states() {
@@ -819,7 +753,7 @@ mod tests {
         ));
         feed.publish(record(1.0)).await;
         assert!(
-            matches!(cursor.recv().await.unwrap(), AgentStateEvent::Delta { agent: Some(agent), .. } if agent.progress == Some(1.0))
+            matches!(cursor.recv().await.unwrap(), AgentStateEvent::Delta { operation: DeltaOperation::Upsert { agent }, .. } if agent.progress == Some(1.0))
         );
     }
 
@@ -831,7 +765,6 @@ mod tests {
         assert!(weak.upgrade().is_none());
     }
     use crate::{
-        adapter::{decode_event, AdapterEvent},
         protocol::{AgentState, SessionStats},
         tui::{retain_selection, state::AgentTable, Scope},
     };
@@ -924,7 +857,6 @@ mod tests {
         let server = serve_snapshot_response(listener, UNSUPPORTED);
         let shutdown = CancellationToken::new();
         let feed = Feed::start(path, Duration::from_secs(1), shutdown.clone()).await;
-        wait_for_source_status(&feed, SourceStatus::UnsupportedProtocol).await;
         match feed.snapshot().await {
             AgentStateEvent::Snapshot {
                 source_status: SourceStatus::UnsupportedProtocol,
@@ -1029,41 +961,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fifty_hz_source_is_coalesced_to_four_hz() {
-        let feed = Feed::fixed(AppMode::Live, vec![record(0.0)]).await;
-        let mut changes = feed.subscribe();
-        let started = std::time::Instant::now();
-        for i in 1..=50 {
-            feed.publish_high_frequency(record(i as f64 / 50.0)).await;
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        let mut count = 0;
-        while changes.try_recv().is_ok() {
-            count += 1;
-        }
-        eprintln!(
-            "50 Hz source produced {count} deltas in {:.3}s",
-            started.elapsed().as_secs_f64()
-        );
-        assert!(count <= 2, "observed {count} deltas in about one second");
-        assert!(count >= 1, "coalescer stopped publishing");
-    }
-
-    #[tokio::test]
     async fn authoritative_disappearance_is_broadcast_once_then_evicted() {
         let feed = Feed::fixed(AppMode::Live, vec![record(0.0)]).await;
-        let mut changes = feed.subscribe();
-        feed.apply_live(vec![], vec!["a".into()]).await;
+        let (mut changes, _) = feed.subscribe_snapshot().await;
+        feed.apply_live(NormalizedSnapshot {
+            ended_ids: vec!["a".into()],
+            ..Default::default()
+        })
+        .await;
         assert!(
-            matches!(changes.try_recv().unwrap(),AgentStateEvent::Delta{agent:Some(agent),..} if agent.state==AgentState::Ended)
+            matches!(changes.try_recv().unwrap(),AgentStateEvent::Delta { operation: DeltaOperation::Upsert { agent }, .. } if agent.state==AgentState::Ended)
         );
         for _reconnect in 0..3 {
             assert!(
                 matches!(feed.snapshot().await,AgentStateEvent::Snapshot{agents,..} if agents.is_empty())
             );
         }
-        feed.apply_live(vec![], vec!["a".into()]).await;
+        feed.apply_live(NormalizedSnapshot {
+            ended_ids: vec!["a".into()],
+            ..Default::default()
+        })
+        .await;
         assert!(changes.try_recv().is_err(), "ended must not repeat");
         assert!(
             matches!(feed.snapshot().await,AgentStateEvent::Snapshot{agents,..} if agents.is_empty())
@@ -1092,11 +1010,11 @@ mod tests {
         assert_eq!(second.ended_ids, ["t-1"]);
 
         let feed = Feed::fixed(AppMode::Live, vec![]).await;
-        let mut changes = feed.subscribe();
+        let (mut changes, _) = feed.subscribe_snapshot().await;
         let mut table = AgentTable::default();
-        feed.apply_live(first.agents, first.ended_ids).await;
+        feed.apply_live(first).await;
         table.apply(changes.recv().await.unwrap());
-        feed.apply_live(second.agents, second.ended_ids).await;
+        feed.apply_live(second).await;
         table.apply(changes.recv().await.unwrap());
         assert_eq!(
             table
@@ -1111,19 +1029,6 @@ mod tests {
         let freezer_text = crate::tui::scene::tests::text(&freezer);
         assert!(freezer_text.contains("WALK-IN FREEZER"));
         assert!(freezer_text.contains("CODEX"));
-
-        let before = table.board().to_vec();
-        let exited = decode_event(
-            serde_json::from_str(include_str!("../tests/fixtures/event-pane-exited.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            exited,
-            AdapterEvent::Exited {
-                pane_id: "p-1".into()
-            }
-        );
-        assert_eq!(table.board(), before);
     }
 
     #[tokio::test]
@@ -1146,12 +1051,16 @@ mod tests {
             )
             .unwrap();
         let feed = Feed::fixed(AppMode::Live, vec![]).await;
-        let mut changes = feed.subscribe();
+        let (mut changes, _) = feed.subscribe_snapshot().await;
         let mut table = AgentTable::default();
-        feed.apply_live(first.agents, first.ended_ids).await;
+        feed.apply_live(first).await;
         table.apply(changes.recv().await.unwrap());
-        feed.transition_to_live(second.agents, second.ended_ids, second.workspaces)
-            .await;
+        feed.inner
+            .write()
+            .await
+            .set_source_error(&adapter::AdapterError::Timeout, AppMode::Live);
+        table.apply(changes.recv().await.unwrap());
+        feed.apply_live(second).await;
         table.apply(changes.recv().await.unwrap());
         table.apply(changes.recv().await.unwrap());
         assert!(table.agents().all(|agent| agent.id != "t-1"));
@@ -1177,77 +1086,108 @@ mod tests {
             .unwrap();
         let demo_agent = live.agents[0].clone();
         let feed = Feed::fixed(AppMode::Demo, vec![demo_agent.clone()]).await;
-        let mut changes = feed.subscribe();
+        let (mut changes, _) = feed.subscribe_snapshot().await;
         let mut table = AgentTable::default();
         table.apply(feed.snapshot().await);
 
         let mut ended = demo_agent;
         ended.state = AgentState::Ended;
-        feed.replace_demo(vec![ended]).await;
+        feed.inner.write().await.replace_demo(vec![ended]);
         table.apply(changes.recv().await.unwrap());
         assert_eq!(table.board()[0].id, "t-1");
 
-        feed.transition_to_live(
-            live.agents.clone(),
-            live.ended_ids.clone(),
-            live.workspaces.clone(),
-        )
+        feed.apply_live(NormalizedSnapshot {
+            agents: live.agents.clone(),
+            workspaces: live.workspaces.clone(),
+            ..Default::default()
+        })
         .await;
         table.apply(changes.recv().await.unwrap());
         assert!(table.board().is_empty());
         assert_eq!(table.agents().next().unwrap().id, "t-1");
 
-        feed.apply_live(vec![], vec!["t-1".into()]).await;
+        feed.apply_live(NormalizedSnapshot {
+            ended_ids: vec!["t-1".into()],
+            ..Default::default()
+        })
+        .await;
         table.apply(changes.recv().await.unwrap());
         assert_eq!(table.board()[0].id, "t-1");
-        feed.transition_to_live(live.agents, live.ended_ids, live.workspaces)
-            .await;
+        feed.inner
+            .write()
+            .await
+            .set_source_error(&adapter::AdapterError::Timeout, AppMode::Live);
+        table.apply(changes.recv().await.unwrap());
+        feed.apply_live(live).await;
         table.apply(changes.recv().await.unwrap());
         assert_eq!(table.board()[0].id, "t-1");
     }
 
-    #[tokio::test]
-    async fn twelve_record_chatty_source_stays_below_wire_budget() {
-        let initial = (0..12)
-            .map(|i| {
-                let mut a = record(0.0);
-                a.id = format!("a-{i}");
-                a
-            })
-            .collect();
-        let feed = Feed::fixed(AppMode::Live, initial).await;
-        let mut changes = feed.subscribe();
-        let started = std::time::Instant::now();
-        for tick in 1..=50 {
-            for i in 0..12 {
-                let mut a = record(tick as f64 / 50.0);
-                a.id = format!("a-{i}");
-                feed.publish_high_frequency(a).await;
+    #[tokio::test(start_paused = true)]
+    async fn fifty_hz_updates_reach_every_cook_within_the_wire_budget() {
+        let sample = Normalizer::default()
+            .normalize_snapshot_value(
+                serde_json::from_str(include_str!(
+                    "../tests/fixtures/snapshot-herdr-0.8.2-p20.json"
+                ))
+                .unwrap(),
+                "2026-08-13T12:00:00Z",
+            )
+            .unwrap();
+        let heartbeat = websocket_frame_bytes(&AgentStateEvent::Heartbeat {
+            version: PROTOCOL_VERSION,
+        });
+        for count in [1, 12] {
+            let roster = |tick: u64| NormalizedSnapshot {
+                agents: (0..count)
+                    .map(|i| {
+                        let mut agent = sample.agents[0].clone();
+                        agent.id = format!("{}-{i:02}", agent.id);
+                        agent.pane_id = Some(format!("pane-{i}"));
+                        agent.progress = Some(tick as f64 / 500.0);
+                        agent.session.runtime_ms = tick * 20;
+                        agent
+                    })
+                    .collect(),
+                workspaces: sample.workspaces.clone(),
+                ..Default::default()
+            };
+            let feed = Feed::fixed(AppMode::Live, vec![]).await;
+            feed.apply_live(roster(0)).await;
+            let (mut changes, initial) = feed.subscribe_snapshot().await;
+            let mut table = AgentTable::default();
+            table.apply(initial);
+            let mut bytes = 0;
+            let start = tokio::time::Instant::now();
+            // Ten seconds at 50 Hz. Consume the actual events, counting a
+            // single heartbeat per second and excluding the initial roster.
+            for tick in 1..=500 {
+                feed.apply_live(roster(tick)).await;
+                tokio::time::sleep_until(start + Duration::from_millis(tick * 20)).await;
+                if tick % 50 == 0 {
+                    // Let a flush due at the same instant run before sampling.
+                    tokio::task::yield_now().await;
+                    let frames = changes.len();
+                    assert!(frames <= 4, "{frames} frames in one second");
+                    for _ in 0..frames {
+                        let event = changes.try_recv().unwrap();
+                        bytes += websocket_frame_bytes(&event);
+                        table.apply(event);
+                    }
+                }
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(
+                table.agents().eq(&roster(500).agents),
+                "stale {count}-cook roster"
+            );
+            let rate = bytes as f64 / 10.0 + heartbeat as f64;
+            eprintln!("{count}-cook wire rate: {rate:.1} bytes/s");
+            assert!(rate <= 5_000.0);
         }
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        let mut bytes = 0;
-        while let Ok(event) = changes.try_recv() {
-            bytes += websocket_frame_bytes(serde_json::to_vec(&event).unwrap().len());
-        }
-        let heartbeat_bytes = websocket_frame_bytes(
-            serde_json::to_vec(&AgentStateEvent::Heartbeat {
-                version: PROTOCOL_VERSION,
-            })
-            .unwrap()
-            .len(),
-        );
-        let bytes_per_second =
-            bytes as f64 / started.elapsed().as_secs_f64() + heartbeat_bytes as f64;
-        eprintln!("twelve-record wire rate: {bytes_per_second:.1} bytes/s");
-        assert!(
-            bytes_per_second <= 5_000.0,
-            "observed {bytes_per_second:.1} bytes/s"
-        );
     }
 
-    fn websocket_frame_bytes(payload: usize) -> usize {
+    fn websocket_frame_bytes(event: &AgentStateEvent) -> usize {
+        let payload = serde_json::to_vec(event).unwrap().len();
         payload
             + if payload <= 125 {
                 2
@@ -1259,14 +1199,136 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn subscription_wakes_on_complete_frames_and_never_spins_on_eof() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("eof.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let wake = Arc::new(Notify::new());
+        let shutdown = CancellationToken::new();
+        let watcher = tokio::spawn(watch_events(path, wake.clone(), shutdown.clone()));
+        let (stream, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut stream = BufReader::new(stream);
+        stream.read_line(&mut String::new()).await.unwrap();
+        stream
+            .get_mut()
+            .write_all(b"{\"result\":{\"type\":\"subscription_started\"}}\n")
+            .await
+            .unwrap();
+        for bytes in [
+            include_bytes!("../tests/fixtures/event-status-working.json").as_slice(),
+            include_bytes!("../tests/fixtures/event-status-blocked.json").as_slice(),
+            include_bytes!("../tests/fixtures/event-pane-exited.json").as_slice(),
+        ] {
+            let (first, last) = bytes.split_at(bytes.len() / 2);
+            stream.get_mut().write_all(first).await.unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(25), wake.notified())
+                    .await
+                    .is_err(),
+                "incomplete event woke a refresh"
+            );
+            stream.get_mut().write_all(last).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(1), wake.notified())
+                .await
+                .expect("complete frame must wake a fresh snapshot");
+        }
+        drop(stream);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err(),
+            "immediate resubscription on EOF"
+        );
+        tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .expect("must eventually retry")
+            .unwrap();
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_millis(300), watcher)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_single_poll_cannot_overrun_a_healthy_subscriber() {
+        let mut agents: Vec<_> = (0..4096)
+            .map(|i| AgentRecord {
+                id: format!("t-{i:04}"),
+                ..record(0.0)
+            })
+            .collect();
+        let feed = Feed::fixed(AppMode::Live, agents.clone()).await;
+        let (mut changes, _) = feed.subscribe_snapshot().await;
+        for agent in &mut agents {
+            agent.session.runtime_ms = 1_000;
+        }
+        for state in [AgentState::Working, AgentState::Blocked] {
+            for agent in &mut agents {
+                agent.state = state.clone();
+            }
+            feed.apply_live(NormalizedSnapshot {
+                agents: agents.clone(),
+                ..Default::default()
+            })
+            .await;
+            if state == AgentState::Working {
+                assert!(changes.is_empty());
+                tokio::time::sleep(Duration::from_millis(1_400)).await;
+            }
+            assert_eq!(changes.try_recv().unwrap(), feed.snapshot().await);
+            assert!(changes.is_empty());
+        }
+
+        // Even replacing all 4,096 cooks must preserve the explicit endings
+        // for current subscribers and keep them out of new subscriptions.
+        let mut table = AgentTable::default();
+        table.apply(feed.snapshot().await);
+        let ended_ids = agents.iter().map(|agent| agent.id.clone()).collect();
+        for agent in &mut agents {
+            agent.id.push('x');
+        }
+        feed.apply_live(NormalizedSnapshot {
+            agents,
+            ended_ids,
+            ..Default::default()
+        })
+        .await;
+        let departures = changes.try_recv().unwrap();
+        assert!(
+            matches!(&departures, AgentStateEvent::Snapshot { agents, .. }
+            if agents.len() == 4096 && agents.iter().all(|a| a.state == AgentState::Ended))
+        );
+        table.apply(departures);
+        assert_eq!(table.board().len(), crate::tui::state::BOARD_CAP);
+        assert!(table
+            .board()
+            .iter()
+            .all(|entry| entry.final_state == Some(AgentState::Blocked)));
+        let arrivals = changes.try_recv().unwrap();
+        assert_eq!(arrivals, feed.snapshot().await);
+        table.apply(arrivals);
+        assert_eq!(table.agents().count(), 4096);
+        assert!(table.agents().all(|agent| agent.id.ends_with('x')));
+        assert!(changes.is_empty());
+    }
+
+    #[tokio::test]
     async fn production_live_updates_flow_through_coalescer() {
         let feed = Feed::fixed(AppMode::Live, vec![record(0.0)]).await;
-        let mut changes = feed.subscribe();
-        feed.apply_live_coalesced(vec![record(0.9)], vec![], vec![])
-            .await;
+        let (mut changes, _) = feed.subscribe_snapshot().await;
+        feed.apply_live(update(record(0.9))).await;
         assert!(
             changes.try_recv().is_err(),
             "production update published directly"
+        );
+        assert!(
+            matches!(feed.snapshot().await, AgentStateEvent::Snapshot { agents, .. }
+            if agents[0].progress == Some(0.9)),
+            "new subscribers should see the latest state"
         );
         tokio::time::timeout(Duration::from_millis(1_500), changes.recv())
             .await
@@ -1276,9 +1338,7 @@ mod tests {
 
     #[tokio::test]
     async fn health_recovers_after_all_subscribers_dropped() {
-        // Regression for E2E-1: every health receiver lives inside a WebSocket
-        // connection handler, and all of them are dropped when health goes
-        // false. Recovery must still store `true` for the next subscriber.
+        // Closing all websockets after source loss must not hide recovery from the next client.
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("feed.sock");
         let listener = match UnixListener::bind(&path) {
@@ -1309,32 +1369,27 @@ mod tests {
         })
         .await
         .expect("initial connected snapshot");
-        {
-            let mut health = feed.subscribe_health();
-            server.abort();
-            std::fs::remove_file(&path).unwrap();
-            tokio::time::timeout(Duration::from_secs(6), async {
-                loop {
-                    health.changed().await.unwrap();
-                    if !*health.borrow() {
-                        break;
-                    }
-                }
-            })
-            .await
-            .expect("source loss surfaced");
-        } // last receiver dropped, like the closed WebSocket handlers
-        let restored = serve_snapshots(UnixListener::bind(&path).unwrap());
-        tokio::time::timeout(Duration::from_secs(4), async {
-            loop {
-                if *feed.subscribe_health().borrow() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
+        let (mut changes, _) = feed.subscribe_snapshot().await;
+        server.abort();
+        std::fs::remove_file(&path).unwrap();
+        tokio::time::timeout(Duration::from_secs(6), async {
+            while !changes.recv().await.unwrap().disconnected() {}
         })
         .await
-        .expect("health must recover with no live subscribers");
+        .expect("source loss surfaced");
+        drop(changes);
+
+        let restored = serve_snapshots(UnixListener::bind(&path).unwrap());
+        tokio::time::timeout(
+            Duration::from_secs(4),
+            wait_for_source_status(&feed, SourceStatus::Connected),
+        )
+        .await
+        .expect("source must recover without listeners");
+        let (_, snapshot) = feed.subscribe_snapshot().await;
+        assert!(
+            matches!(snapshot, AgentStateEvent::Snapshot { mode: AppMode::Live, source_status: SourceStatus::Connected, agents, .. } if agents.len() == 1)
+        );
         shutdown.cancel();
         restored.abort();
     }
@@ -1350,26 +1405,29 @@ mod tests {
             }
             Err(error) => panic!("bind stub socket: {error}"),
         };
-        let server = serve_snapshots(listener);
         let shutdown = CancellationToken::new();
         let feed = Feed::start(path.clone(), Duration::from_secs(1), shutdown.clone()).await;
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                if matches!(feed.snapshot().await,AgentStateEvent::Snapshot{mode:AppMode::Live,agents,..} if agents.len()==1) {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        }).await.expect("startup snapshot");
-        let mut health = feed.subscribe_health();
+        // An open socket has not yet replied. A new subscriber must not
+        // see made-up cooks or a claim that the socket is unavailable.
+        let first = feed.subscribe_snapshot();
+        tokio::pin!(first);
+        assert!(futures_util::poll!(&mut first).is_pending());
+        let server = serve_snapshots(listener);
+        let (mut changes, snapshot) = tokio::time::timeout(Duration::from_secs(2), first)
+            .await
+            .expect("startup snapshot");
+        assert!(matches!(
+            snapshot,
+            AgentStateEvent::Snapshot {
+                mode: AppMode::Live,
+                source_status: SourceStatus::Connected,
+                agents,
+                ..
+            } if agents.len() == 1 && agents[0].id == "t-1"
+        ));
         server.abort();
-        tokio::time::timeout(Duration::from_secs(4), async {
-            loop {
-                health.changed().await.unwrap();
-                if !*health.borrow() {
-                    break;
-                }
-            }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !changes.recv().await.unwrap().disconnected() {}
         })
         .await
         .expect("source loss surfaced");
@@ -1385,12 +1443,13 @@ mod tests {
         const RESTORED: &[u8] = br#"{"result":{"snapshot":{"version":"0.7.5","protocol":17,"workspaces":[],"tabs":[],"panes":[],"layouts":[],"agents":[{"terminal_id":"t-restored","pane_id":"p-restored","agent_status":"idle"}]}}}"#;
         let restored = serve_snapshot_response(UnixListener::bind(&path).unwrap(), RESTORED);
         tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                health.changed().await.unwrap();
-                if *health.borrow() {
-                    break;
+            while !matches!(
+                changes.recv().await.unwrap(),
+                AgentStateEvent::Snapshot {
+                    source_status: SourceStatus::Connected,
+                    ..
                 }
-            }
+            ) {}
         })
         .await
         .expect("source reconnected");
@@ -1416,7 +1475,7 @@ mod tests {
                 ..
             } if !agents.is_empty()
         ));
-        let mut changes = feed.subscribe();
+        let (mut changes, _) = feed.subscribe_snapshot().await;
         let listener = match UnixListener::bind(&path) {
             Ok(listener) => listener,
             Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {

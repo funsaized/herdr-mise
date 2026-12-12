@@ -35,6 +35,53 @@ const snap = (
   agents,
 });
 
+it("keeps one observed wait across a workspace move and an outage", () => {
+  const recap = new ServiceRecap();
+  const a = agent("a", "blocked", cases.transitions[0]!.generation);
+  const moved = { ...a, workspaceId: "two" };
+  recap.apply(snap([a]), 1000);
+  recap.apply(snap([moved]), 3000);
+  recap.apply(snap([moved]), 4000);
+  recap.apply(snap([moved], "timeout"), 6000);
+  expect(recap.summary(null, 8000)).toMatchObject({
+    blockedMs: 3000,
+    medianWaitMs: 3000,
+    blockedOccurrences: 1,
+    interrupted: true,
+  });
+  expect(recap.summary("one", 8000).medianWaitMs).toBe(2000);
+  expect(recap.summary("two", 8000).medianWaitMs).toBe(1000);
+  recap.apply(snap([moved]), 9000);
+  recap.apply(snap([{ ...moved, stateKnown: false }]), 10000);
+  const all = recap.summary(null, 12000);
+  expect(all).toMatchObject({
+    blockedMs: 4000,
+    medianWaitMs: 4000,
+    worstWaitMs: 4000,
+    blockedOccurrences: 1,
+  });
+  expect(recap.summary("two", 12000).medianWaitMs).toBe(2000);
+  expect(all.agents[0]?.partial).toBe(true);
+});
+
+it("a missing state does not invent a wait or an agent with zeroes", () => {
+  const recap = new ServiceRecap();
+  const a = agent("a", "blocked", cases.transitions[0]!.generation);
+  recap.apply(snap([{ ...a, stateKnown: false }]), 1000);
+  expect(recap.summary(null, 2000)).toMatchObject({
+    blockedMs: 0,
+    medianWaitMs: null,
+    agents: [],
+  });
+  recap.apply(snap([a]), 3000);
+  recap.apply(snap([{ ...a, stateKnown: false }]), 4000);
+  expect(recap.summary(null, 7000)).toMatchObject({
+    blockedMs: 1000,
+    medianWaitMs: 1000,
+    partial: true,
+  });
+});
+
 it("service recap excludes gaps and preserves retained outcomes", () => {
   const recap = new ServiceRecap();
   for (const step of cases.transitions)
@@ -59,7 +106,7 @@ it("service recap excludes gaps and preserves retained outcomes", () => {
     result.ended,
   ]).toEqual([2000, 1000, 1000, 1, 1, 1]);
   recap.apply(
-    snap([agent("a", "ended", cases.transitions[4].generation)]),
+    snap([agent("a", "ended", cases.transitions[4]!.generation)]),
     6000,
   );
   expect(recap.summary(null, 6000).ended).toBe(1);
@@ -98,7 +145,7 @@ it("recap catalog lookup preserves renamed and removed workspace labels", () => 
     },
   }));
   const agents = catalog.map((w, i) =>
-    agent(`a${i}`, "working", cases.transitions[0].generation, w.id),
+    agent(`a${i}`, "working", cases.transitions[0]!.generation, w.id),
   );
   recap.apply({ ...snap(agents), workspaces: catalog } as AgentStateEvent, 0);
   expect(reads).toBe(RECAP_LIMIT);
@@ -116,7 +163,7 @@ it("recap catalog lookup preserves renamed and removed workspace labels", () => 
     { id: "w1", label: "/kitchen/1/shared" },
   ]);
   recap.apply(snap([]), 2000);
-  expect(recap.summary(null, 2000).workspaces[0].label).toBe(
+  expect(recap.summary(null, 2000).workspaces[0]?.label).toBe(
     "/kitchen/0/shared",
   );
   recap.apply(
@@ -129,6 +176,7 @@ it("recap catalog lookup preserves renamed and removed workspace labels", () => 
 it("service recap bounds retention across agent and workspace churn", () => {
   const recap = new ServiceRecap();
   recap.apply(snap([]), 0);
+  expect(recap.summary(null, 1000).startedAt).toBeNull();
   for (let i = 0; i <= RECAP_LIMIT; i++) {
     recap.apply(
       snap([agent(`a${i}`, "blocked", "2026-01-01T00:00:00Z", `w${i}`)]),
@@ -153,7 +201,6 @@ it("service recap updates same-state observations and resets between demo and li
   expect(recap.summary(null, 300).blockedOccurrences).toBe(2);
   recap.apply(snap([], "timeout", "demo"), 400);
   expect(recap.summary(null, 400).blockedOccurrences).toBe(0);
-  expect(recap.revision).toBeGreaterThan(1);
   recap.apply(
     snap([agent("a", "ended", "2026-01-01T00:00:02Z")], "timeout", "demo"),
     500,
@@ -178,7 +225,7 @@ it("service recap excludes delayed source failure time despite heartbeats", () =
   recap.apply(snap([blocked]), cases.delayedFailure.healthy);
   recap.apply(
     { type: "heartbeat", version: 1 },
-    cases.delayedFailure.failedPolls[0],
+    cases.delayedFailure.failedPolls[0]!,
   );
   recap.apply(snap([blocked], "timeout"), cases.delayedFailure.notification);
   expect(recap.summary(null, 4000).blockedMs).toBe(0);

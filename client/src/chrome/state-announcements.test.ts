@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentStateEvent } from "../../../protocol/generated/agent-state-event";
 import fixture from "../../../protocol/fixtures/snapshot.v1.json";
@@ -164,6 +165,41 @@ describe("state announcements", () => {
     expect(message?.length).toBeLessThan(160);
     controller.destroy();
     store.destroy();
+  });
+
+  it("clears cooks together and announces only the current workspace", () => {
+    vi.useFakeTimers();
+    const clock = scheduler(),
+      store = new AgentStore(clock, { doneTimeoutMs: 500 }),
+      announce = vi.fn(),
+      changed = vi.fn(),
+      controller = new StateAnnouncementController(store, announce, clock);
+    const cooks = Array.from({ length: 30 }, (_, index) => ({
+      ...snapshot.agents[0]!,
+      id: String(index),
+      workspaceId: index < 12 ? "here" : "elsewhere",
+      state: "done" as const,
+    }));
+    store.apply({ ...snapshot, agents: cooks });
+    store.selectWorkspace("here");
+    store.select("1");
+    expect(vi.getTimerCount()).toBe(1);
+    store.subscribe(changed);
+    vi.advanceTimersByTime(500);
+    expect(changed).toHaveBeenCalledOnce();
+    expect(announce).toHaveBeenCalledExactlyOnceWith(
+      "12 plated cooks cleared from the kitchen",
+    );
+    expect(store.snapshot()).toMatchObject({
+      selectedId: null,
+      hiddenDone: 12,
+      count: 12,
+    });
+    store.selectWorkspace(null);
+    expect(store.snapshot()).toMatchObject({ hiddenDone: 30, count: 30 });
+    controller.destroy();
+    store.destroy();
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("ignores heartbeats, progress-only updates, and repeated states", () => {

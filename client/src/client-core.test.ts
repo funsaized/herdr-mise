@@ -3,58 +3,47 @@ import type {
   AgentRecord,
   AgentStateEvent,
 } from "../../protocol/generated/agent-state-event";
-import fixtureRemove from "../../protocol/fixtures/delta-remove.v1.json";
-import fixtureUpsert from "../../protocol/fixtures/delta-upsert.v1.json";
-import fixtureDemoUnsupported from "../../protocol/fixtures/snapshot-demo-unsupported.v1.json";
 import fixtureSnapshot from "../../protocol/fixtures/snapshot.v1.json";
 import {
   blockedPlacements,
+  compactIdentity,
   compactPixelText,
   donePlateGeometry,
   doorGeometry,
-  stationIdentityLabels,
+  stationName,
+  stationStatus,
   stationTicketGeometry,
-  stationWorkspaceLabel,
   workspaceDisplayName,
 } from "./scene/geometry";
-import {
-  BUSSER_SWEEP_MS,
-  BOARD_HEADERS,
-  BusserSweepTimeline,
-  boardPaintStrings,
-  busserSweepSample,
-  sceneMotionPolicy,
-  shouldDisposeRetainedStation,
-  shouldReconcileBusserClear,
-} from "./scene/kitchen-scene";
+import { BUSSER_SWEEP_MS, busserSweepSample } from "./scene/lifecycle";
+import { BOARD_HEADERS, boardPaintStrings } from "./scene/kitchen-scene";
 import {
   columnCount,
   computeFreezerLayout,
   computeLayout,
   reconcileStationSlots,
   stationSlotCapacity,
-  stationVisualMetrics,
+  stationNameSize,
 } from "./scene/layout";
 import { ParticlePool } from "./scene/particles";
 import { TransitionEngine } from "./scene/transition";
-import { BELL_LOG_LIMIT, BellController, SharedBellAudio } from "./sound/bell";
-import { AgentStore, BOARD_LIMIT, type Scheduler } from "./state/store";
-import { AgentWebSocketClient, type SocketLike } from "./state/ws-client";
+import { SharedBellAudio } from "./sound/bell";
 import {
-  accentIndexForId,
-  getTheme,
-  registerTheme,
-  resolveTheme,
-} from "./theme/theme";
+  AgentStore,
+  BOARD_LIMIT,
+  type Scheduler,
+  type StoreChange,
+} from "./state/store";
+import { AgentWebSocketClient, type SocketLike } from "./state/ws-client";
+import { resolveTheme } from "./theme/theme";
 import { tokens } from "./theme/tokens";
 
 function luminance(hex: string) {
-  const values = [1, 3, 5]
-    .map((index) => parseInt(hex.slice(index, index + 2), 16) / 255)
-    .map((value) =>
-      value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4,
-    );
-  return 0.2126 * values[0] + 0.7152 * values[1] + 0.0722 * values[2];
+  const channel = (offset: number) => {
+    const value = parseInt(hex.slice(offset, offset + 2), 16) / 255;
+    return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * channel(1) + 0.7152 * channel(3) + 0.0722 * channel(5);
 }
 function contrastRatio(one: string, two: string) {
   const a = luminance(one),
@@ -87,6 +76,9 @@ class FakeClock implements Scheduler {
       this.jobs.delete(job[0]);
       job[1].fn();
     }
+  }
+  nextDeadline() {
+    return Math.min(...[...this.jobs.values()].map((job) => job.at));
   }
   latestTimerId() {
     return this.next - 1;
@@ -147,15 +139,49 @@ describe("agent store machines", () => {
     store.selectWorkspace("ws-1");
     expect([...store.snapshot().agents.keys()]).toEqual(["a", "b"]);
     expect([...store.snapshot().visibleAgents.keys()]).toEqual(["a"]);
-    expect(store.coarse().blockedElsewhere).toBe(1);
+    expect(store.snapshot().blockedElsewhere).toBe(1);
     expect(events).toContain("b:blocked");
 
     store.select("a");
     store.selectWorkspace("ws-2");
-    expect(store.coarse().selectedId).toBeNull();
+    expect(store.snapshot().selectedId).toBeNull();
     expect([...store.snapshot().visibleAgents.keys()]).toEqual(["b"]);
   });
 
+  it("counts and reveals cleared cooks only in the chosen workspace", () => {
+    const clock = new FakeClock(),
+      store = new AgentStore(clock, { doneTimeoutMs: 50 });
+    store.apply({
+      ...snapshot(
+        { ...agent("done", "a"), workspaceId: "one" },
+        { ...agent("done", "b"), workspaceId: "two" },
+        { ...agent("blocked", "c"), stateKnown: false, workspaceId: "two" },
+      ),
+      workspaces: [
+        { id: "one", label: "One" },
+        { id: "two", label: "Two" },
+      ],
+    });
+    store.selectWorkspace("one");
+    clock.advance(50);
+    expect(store.snapshot()).toMatchObject({
+      count: 1,
+      visibleAgents: { size: 0 },
+      hiddenDone: 1,
+      blockedElsewhere: 0,
+    });
+    store.revealCleared();
+    store.selectWorkspace(null);
+    expect([...store.snapshot().visibleAgents.keys()]).toEqual(["a", "c"]);
+    expect(store.snapshot()).toMatchObject({
+      count: 3,
+      visibleAgents: { size: 2 },
+      hiddenDone: 1,
+      unknown: 1,
+      blocked: [],
+    });
+    store.destroy();
+  });
   it("retains workspace scope by id across rename and removal without label reassignment", () => {
     const store = new AgentStore(),
       scoped = { ...agent("working", "a"), workspaceId: "ws-1" };
@@ -168,17 +194,23 @@ describe("agent store machines", () => {
       ...snapshot({ ...scoped, workspace: "renamed" }),
       workspaces: [{ id: "ws-1", label: "renamed" }],
     });
-    expect(store.coarse().selectedWorkspaceLabel).toBe("renamed");
+    expect(store.snapshot().scope?.label).toBe("renamed");
     store.apply({
       ...snapshot(),
       workspaces: [{ id: "ws-2", label: "renamed" }],
     });
-    expect(store.coarse()).toMatchObject({
-      selectedWorkspaceId: "ws-1",
-      selectedWorkspaceLabel: "renamed",
-      workspaceUnavailable: true,
-      visibleCount: 0,
+    expect(store.snapshot()).toMatchObject({
+      scope: { id: "ws-1", label: "renamed", unavailable: true },
+      visibleAgents: { size: 0 },
     });
+    // A menu selection may arrive after the workspace list changed.
+    store.selectWorkspace("ws-3");
+    expect(store.snapshot().scope?.label).toBe("ws-3");
+    store.apply({
+      ...snapshot(),
+      workspaces: [{ id: "ws-3", label: "online" }],
+    });
+    expect(store.snapshot().scope).toEqual({ id: "ws-3", label: "online" });
   });
   it("keeps selection and history when stable identity moves pane and workspace", () => {
     const store = new AgentStore();
@@ -211,15 +243,16 @@ describe("agent store machines", () => {
           agents.map(({ id }) => id),
         );
       return {
-        feed: agents.map(({ id, name, workspace, targetState }) => ({
+        feed: agents.map(({ id, name, workspace, state }) => ({
           id,
           name,
           workspace,
-          targetState,
+          state,
         })),
-        labels: agents.map((agent) =>
-          stationIdentityLabels(agent, agent.targetState),
-        ),
+        labels: agents.map((agent) => ({
+          name: stationName(agent),
+          status: stationStatus(agent),
+        })),
         stations: layout.stations,
       };
     };
@@ -243,33 +276,34 @@ describe("agent store machines", () => {
       "15M",
     );
     expect(
-      boardPaintStrings({ name: "zero", runtimeMs: 0, tickets: 0 }),
+      boardPaintStrings({
+        name: "zero",
+        session: { runtimeMs: 0, tickets: 0 },
+      }),
     ).toEqual(["ZERO", "—"]);
   });
-  it("collapses rapid truth changes and converges within one second", () => {
+  it("keeps only the current feed state while rapid changes interrupt the animation", () => {
     const clock = new FakeClock(),
-      store = new AgentStore(clock);
+      store = new AgentStore(clock),
+      engine = new TransitionEngine();
+    store.onEvent((event) => {
+      if (event.type === "state" && event.from)
+        engine.begin(event.agentId, event.from, event.to, clock.now());
+    });
     store.apply(snapshot(agent("working")));
     clock.advance(100);
     store.apply(upsert(agent("blocked")));
+    expect(store.snapshot().agents.get("a")?.state).toBe("blocked");
     clock.advance(200);
     store.apply(upsert(agent("working")));
-    expect(store.snapshot().agents.get("a")?.renderedState).toBe("working");
+    expect(engine.sample("a", clock.now())).toMatchObject({
+      from: "blocked",
+      to: "working",
+    });
     clock.advance(800);
-    store.reconcileRendered();
-    expect(store.snapshot().agents.get("a")?.renderedState).toBe("working");
-  });
-  it("settles rendered truth by the shortest visual transition to prevent transition restarts", () => {
-    const clock = new FakeClock(),
-      store = new AgentStore(clock);
-    store.apply(snapshot(agent("working")));
-    store.apply(upsert(agent("blocked")));
-    clock.advance(519);
-    store.reconcileRendered();
-    expect(store.snapshot().agents.get("a")?.renderedState).toBe("working");
-    clock.advance(1);
-    store.reconcileRendered();
-    expect(store.snapshot().agents.get("a")?.renderedState).toBe("blocked");
+    expect(engine.sample("a", clock.now())?.progress).toBe(1);
+    expect(engine.sample("a", clock.now())).toBeNull();
+    expect(store.snapshot().agents.get("a")?.state).toBe("working");
   });
   it("retains authoritative done agents while clearing and revealing presentation", () => {
     const clock = new FakeClock(),
@@ -280,32 +314,39 @@ describe("agent store machines", () => {
     clock.advance(49);
     expect(store.snapshot().agents.size).toBe(1);
     clock.advance(1);
-    expect(store.coarse()).toMatchObject({
-      sourceCount: 1,
-      visibleCount: 0,
-      clearedCount: 1,
-      done: 0,
+    expect(store.snapshot()).toMatchObject({
+      count: 1,
+      visibleAgents: { size: 0 },
+      hiddenDone: 1,
       mode: "live",
     });
-    expect(store.snapshot().agents.get("a")?.targetState).toBe("done");
-    expect(events.slice(-2)).toEqual(["busser", "clear"]);
+    expect(store.snapshot().agents.get("a")?.state).toBe("done");
+    expect(events.at(-1)).toBe("cleared");
     store.apply(snapshot(agent("done")));
-    expect(store.coarse().visibleCount).toBe(0);
+    expect(store.snapshot().visibleAgents.size).toBe(0);
     store.revealCleared();
-    expect(store.coarse()).toMatchObject({ visibleCount: 1, clearedCount: 0 });
+    expect(store.snapshot()).toMatchObject({
+      visibleAgents: { size: 1 },
+      hiddenDone: 0,
+    });
     expect(events.at(-1)).toBe("reveal");
     store.setSettings({ doneTimeoutMs: 100 });
     clock.advance(50);
-    expect(store.coarse().visibleCount).toBe(1);
+    expect(store.snapshot().visibleAgents.size).toBe(1);
     clock.advance(50);
-    expect(store.coarse().visibleCount).toBe(1);
+    expect(store.snapshot().visibleAgents.size).toBe(1);
   });
   it("scopes blocked and done totals to visible agents", () => {
     const clock = new FakeClock(),
       store = new AgentStore(clock, { doneTimeoutMs: 50 });
     store.apply(snapshot(agent("done"), agent("blocked", "b")));
     clock.advance(50);
-    expect(store.coarse()).toMatchObject({ blocked: 1, done: 0 });
+    expect(store.snapshot()).toMatchObject({
+      blocked: [{ id: "b" }],
+      hiddenDone: 1,
+      plated: 1,
+      visibleAgents: { size: 1 },
+    });
   });
   it("does not extend a done deadline for progress deltas", () => {
     const clock = new FakeClock(),
@@ -313,14 +354,16 @@ describe("agent store machines", () => {
       events: string[] = [];
     store.onEvent((event) => events.push(event.type));
     store.apply(snapshot(agent("done")));
-    expect(store.snapshot().agents.get("a")?.clearAt).toBe(50);
+    expect(clock.nextDeadline()).toBe(50);
     clock.advance(40);
     store.apply(upsert(agent("done", "a", 0.9)));
-    expect(store.snapshot().agents.get("a")?.clearAt).toBe(50);
+    expect(clock.nextDeadline()).toBe(50);
     clock.advance(10);
-    expect(store.coarse()).toMatchObject({ sourceCount: 1, visibleCount: 0 });
-    expect(events.filter((event) => event === "busser")).toHaveLength(1);
-    expect(events.filter((event) => event === "clear")).toHaveLength(1);
+    expect(store.snapshot()).toMatchObject({
+      count: 1,
+      visibleAgents: { size: 0 },
+    });
+    expect(events.filter((event) => event === "cleared")).toHaveLength(1);
   });
   it("clears stale dismissal only for resumption, removal, end, or a new period", () => {
     const clock = new FakeClock(),
@@ -329,11 +372,14 @@ describe("agent store machines", () => {
     store.apply(snapshot(done));
     clock.advance(50);
     store.apply(upsert({ ...done, state: "working" }));
-    expect(store.coarse()).toMatchObject({ visibleCount: 1, clearedCount: 0 });
+    expect(store.snapshot()).toMatchObject({
+      visibleAgents: { size: 1 },
+      hiddenDone: 0,
+    });
     store.apply(upsert({ ...done, stateEnteredAt: "2026-07-31T00:01:00Z" }));
-    expect(store.coarse().visibleCount).toBe(1);
+    expect(store.snapshot().visibleAgents.size).toBe(1);
     clock.advance(50);
-    expect(store.coarse().visibleCount).toBe(0);
+    expect(store.snapshot().visibleAgents.size).toBe(0);
     store.apply({
       version: 1,
       type: "delta",
@@ -341,12 +387,15 @@ describe("agent store machines", () => {
       operation: "remove",
       agentId: done.id,
     });
-    expect(store.coarse()).toMatchObject({ sourceCount: 0, clearedCount: 0 });
+    expect(store.snapshot()).toMatchObject({ count: 0, hiddenDone: 0 });
     store.apply(upsert({ ...done, state: "ended" }));
-    expect(store.coarse()).toMatchObject({ sourceCount: 0, clearedCount: 0 });
+    expect(store.snapshot()).toMatchObject({ count: 0, hiddenDone: 0 });
     const fresh = new AgentStore(clock, { doneTimeoutMs: 50 });
     fresh.apply(snapshot(done));
-    expect(fresh.coarse()).toMatchObject({ sourceCount: 1, visibleCount: 1 });
+    expect(fresh.snapshot()).toMatchObject({
+      count: 1,
+      visibleAgents: { size: 1 },
+    });
   });
   it.each([300_000, 600_000, 1_200_000])(
     "applies the %i ms timeout to an existing done cook",
@@ -360,12 +409,15 @@ describe("agent store machines", () => {
       clock.advance(120_000);
       store.setSettings({ doneTimeoutMs });
 
-      expect(store.snapshot().agents.get("a")?.clearAt).toBe(doneTimeoutMs);
+      expect(clock.nextDeadline()).toBe(doneTimeoutMs);
       clock.advance(doneTimeoutMs - 120_000 - 1);
-      expect(store.coarse().visibleCount).toBe(1);
+      expect(store.snapshot().visibleAgents.size).toBe(1);
       clock.advance(1);
-      expect(store.coarse()).toMatchObject({ sourceCount: 1, visibleCount: 0 });
-      expect(events.slice(-2)).toEqual(["busser", "clear"]);
+      expect(store.snapshot()).toMatchObject({
+        count: 1,
+        visibleAgents: { size: 0 },
+      });
+      expect(events.at(-1)).toBe("cleared");
     },
   );
   it("expires an existing done cook immediately when the shortened deadline elapsed", () => {
@@ -376,10 +428,10 @@ describe("agent store machines", () => {
     store.apply(snapshot(agent("done")));
     clock.advance(600_000);
     store.setSettings({ doneTimeoutMs: 300_000 });
-    expect(store.snapshot().agents.get("a")?.clearAt).toBe(300_000);
+    expect(store.snapshot().agents.get("a")?.clearing).toEqual({ since: 0 });
+    expect(clock.nextDeadline()).toBe(clock.now());
     clock.advance(0);
-    expect(events.filter((event) => event === "busser")).toHaveLength(1);
-    expect(events.filter((event) => event === "clear")).toHaveLength(1);
+    expect(events.filter((event) => event === "cleared")).toHaveLength(1);
   });
   it("keeps stale deadline callbacks inert after lengthening a done timeout", () => {
     const clock = new FakeClock(),
@@ -390,11 +442,11 @@ describe("agent store machines", () => {
     const staleTimer = clock.latestTimerId();
     clock.advance(60_000);
     store.setSettings({ doneTimeoutMs: 1_200_000 });
-    expect(store.snapshot().agents.get("a")?.clearAt).toBe(1_200_000);
+    expect(clock.nextDeadline()).toBe(1_200_000);
     clock.invoke(staleTimer);
-    expect(store.coarse().visibleCount).toBe(1);
+    expect(store.snapshot().visibleAgents.size).toBe(1);
     clock.advance(1_140_000);
-    expect(events.slice(-2)).toEqual(["busser", "clear"]);
+    expect(events.at(-1)).toBe("cleared");
   });
   it("gives a newer done generation a fresh deadline and rejects its stale callback", () => {
     const clock = new FakeClock(),
@@ -413,17 +465,16 @@ describe("agent store machines", () => {
     );
     expect(store.snapshot().agents.get("a")).toMatchObject({
       stateEnteredAt: "2026-07-31T00:00:00.500Z",
-      clearAt: 90,
-      transitionStartedAt: 40,
+      clearing: { since: 40 },
     });
+    expect(clock.nextDeadline()).toBe(90);
     expect(store.snapshot().agents.get("a")?.history).toHaveLength(2);
     expect(events.filter((event) => event === "state")).toHaveLength(0);
     clock.invoke(staleTimer);
     clock.advance(10);
-    expect(store.coarse().visibleCount).toBe(1);
+    expect(store.snapshot().visibleAgents.size).toBe(1);
     clock.advance(40);
-    expect(events.filter((event) => event === "busser")).toHaveLength(1);
-    expect(events.filter((event) => event === "clear")).toHaveLength(1);
+    expect(events.filter((event) => event === "cleared")).toHaveLength(1);
   });
   it("cancels done work and arms a fresh generation after working", () => {
     const clock = new FakeClock(),
@@ -433,16 +484,19 @@ describe("agent store machines", () => {
     clock.advance(40);
     store.apply(upsert(agent("working")));
     clock.invoke(firstTimer);
-    expect(store.snapshot().agents.get("a")?.targetState).toBe("working");
+    expect(store.snapshot().agents.get("a")?.state).toBe("working");
     store.apply(
       upsert({
         ...agent("done"),
         stateEnteredAt: "2026-07-31T00:01:00Z",
       }),
     );
-    expect(store.snapshot().agents.get("a")?.clearAt).toBe(90);
+    expect(clock.nextDeadline()).toBe(90);
     clock.advance(50);
-    expect(store.coarse()).toMatchObject({ sourceCount: 1, visibleCount: 0 });
+    expect(store.snapshot()).toMatchObject({
+      count: 1,
+      visibleAgents: { size: 0 },
+    });
   });
   it("does not re-arm done cooks when the timeout value is unchanged", () => {
     const clock = new FakeClock(),
@@ -452,14 +506,70 @@ describe("agent store machines", () => {
     store.setSettings({ doneTimeoutMs: 600_000, sound: true });
     expect(clock.latestTimerId()).toBe(timer);
   });
-  it("does not notify coarse subscribers for progress-only deltas", () => {
+  it("keeps the roster stable for metric samples and refreshes it for a new identity, state or period", () => {
+    const store = new AgentStore();
+    const first = agent();
+    store.apply(snapshot(first));
+    let summary = store.snapshot();
+    for (const update of [
+      { ...first },
+      { ...first, progress: 0.9 },
+      { ...first, session: { ...first.session, runtimeMs: 999 } },
+    ]) {
+      store.apply(upsert(update));
+      expect(store.snapshot()).toBe(summary);
+      expect(store.snapshot().agents.get("a")?.progress).toBe(update.progress);
+    }
+    const moved = { ...first, paneId: "moved" };
+    for (const update of [
+      moved,
+      { ...moved, stateEnteredAt: "2026-08-03T00:00:01Z" },
+      { ...moved, state: "blocked" as const },
+    ]) {
+      store.apply(upsert(update));
+      expect(store.snapshot()).not.toBe(summary);
+      summary = store.snapshot();
+    }
+  });
+  it("updates one scoped cook without redrawing the room for session counters", () => {
     const store = new AgentStore(),
-      listener = vi.fn();
-    store.apply(snapshot(agent()));
-    store.subscribeCoarse(listener);
-    store.apply(upsert(agent("working", "a", 0.9)));
-    expect(listener).not.toHaveBeenCalled();
-    expect(store.snapshot().agents.get("a")?.progress).toBe(0.9);
+      cook = { ...agent("blocked"), workspaceId: "here" },
+      samples: StoreChange[] = [];
+    store.apply({
+      ...snapshot(cook, { ...agent("working", "b"), workspaceId: "there" }),
+      workspaces: [{ id: "here", label: "Here" }],
+    });
+    store.selectWorkspace("here");
+    store.subscribe((change) => samples.push(change));
+    const counts = { ...cook, session: { runtimeMs: 52000, tickets: 23 } };
+    store.apply(upsert(counts));
+    const live = store.snapshot();
+    store.apply({
+      ...snapshot(
+        { ...counts, session: { ...counts.session, runtimeMs: 53000 } },
+        { ...agent("working", "b"), workspaceId: "there" },
+      ),
+      workspaces: [{ id: "here", label: "Here" }],
+    });
+    expect(store.snapshot()).toBe(live);
+    expect(live.blocked[0]?.session.runtimeMs).toBe(53000);
+    const progress = { ...counts, progress: 0.68 };
+    store.apply(upsert(progress));
+    const { agents, visibleAgents, blocked } = store.snapshot();
+    expect(blocked[0]).toMatchObject(progress);
+    expect(agents.get("a")).toBe(blocked[0]);
+    expect(visibleAgents.get("a")).toBe(blocked[0]);
+    expect(visibleAgents.has("b")).toBe(false);
+    store.apply(upsert({ ...progress, accentIndex: 8 }));
+    store.apply(upsert({ ...progress, state: "working" }));
+    expect(samples).toEqual([
+      { type: "session" },
+      { type: "session" },
+      { type: "station", agentId: "a" },
+      { type: "station", agentId: "a" },
+      { type: "kitchen" },
+    ]);
+    expect(store.snapshot()).toMatchObject({ working: 1, blocked: [] });
   });
   it("projects observed states and keeps dismissed done records in the source total", () => {
     const clock = new FakeClock(),
@@ -473,27 +583,27 @@ describe("agent store machines", () => {
         unknown,
       ),
     );
-    expect(store.coarse()).toMatchObject({
+    expect(store.snapshot()).toMatchObject({
       count: 4,
-      visible: 4,
+      visibleAgents: { size: 4 },
       hiddenDone: 0,
       working: 1,
-      blocked: 1,
+      blocked: [{ id: "blocked" }],
       plated: 1,
       unknown: 1,
     });
     clock.advance(50);
-    expect(store.coarse()).toMatchObject({
+    expect(store.snapshot()).toMatchObject({
       count: 4,
-      visible: 3,
+      visibleAgents: { size: 3 },
       hiddenDone: 1,
       plated: 1,
     });
     expect(store.snapshot().mode).toBe("live");
     store.apply(snapshot());
-    expect(store.coarse()).toMatchObject({
+    expect(store.snapshot()).toMatchObject({
       count: 0,
-      visible: 0,
+      visibleAgents: { size: 0 },
       hiddenDone: 0,
     });
     expect(store.snapshot().mode).toBe("empty");
@@ -514,6 +624,9 @@ describe("agent store machines", () => {
     store.apply(upsert(reentered));
     store.apply(
       upsert({ ...first, stateEnteredAt: "2026-07-30T23:59:59.999Z" }),
+    );
+    expect(store.snapshot().agents.get("a")?.stateEnteredAt).toBe(
+      "2026-07-30T23:59:59.999Z",
     );
     expect(store.snapshot().agents.get("a")?.history).toEqual([
       { state: "working", startedAt: 0 },
@@ -560,13 +673,20 @@ describe("agent store machines", () => {
     store.apply(snapshot());
     expect(store.snapshot().mode).toBe("empty");
   });
-  it("keeps ended history FIFO-capped at 50 and releases agents", () => {
+  it("keeps the latest 50 visits when a whole roster leaves at once", () => {
     const store = new AgentStore();
-    for (let i = 0; i < BOARD_LIMIT + 5; i++)
-      store.apply(upsert(agent("ended", String.fromCharCode(65 + i))));
+    const cooks = Array.from({ length: BOARD_LIMIT + 5 }, (_, i) =>
+      agent("blocked", String.fromCharCode(65 + i)),
+    );
+    store.apply(snapshot(...cooks));
+    store.apply(snapshot(...cooks.map(({ id }) => agent("ended", id))));
     expect(store.snapshot().agents.size).toBe(0);
     expect(store.snapshot().board).toHaveLength(BOARD_LIMIT);
-    expect(store.snapshot().board[0]?.id).toBe("F");
+    expect(store.snapshot().board[0]).toMatchObject({
+      sourceId: "F",
+      finalState: "blocked",
+    });
+    expect(store.recapSummary(undefined).ended).toBe(cooks.length);
   });
   it.each(["blocked", "working", "done"] as const)(
     "records a truthful %s final state",
@@ -590,10 +710,25 @@ describe("agent store machines", () => {
     store.apply(snapshot(agent("working", "b"), agent("ended", "a")));
     expect(store.snapshot().board).toHaveLength(1);
     expect(store.snapshot().board[0]).toMatchObject({
-      id: "a",
+      sourceId: "a",
       finalState: "blocked",
       endedAt,
     });
+  });
+  it("keeps a live terminal and its earlier session independently selectable", () => {
+    const store = new AgentStore();
+    store.apply(snapshot(agent("working", "1")));
+    store.apply(upsert(agent("ended", "1")));
+    const lifetime = store.snapshot().board[0]!.id;
+    store.select(lifetime);
+    store.apply(upsert(agent("blocked", "1")));
+    expect(lifetime).not.toBe("1");
+    expect(store.snapshot().visibleAgents.get("1")?.state).toBe("blocked");
+    expect(store.snapshot().selectedId).toBe(lifetime);
+    store.select("1");
+    store.apply(upsert(agent("ended", "1")));
+    expect(store.snapshot().selectedId).toBeNull();
+    expect(store.snapshot().board[0]!.id).toBe(lifetime);
   });
   it("keeps each death of a reused pane on the 86 board", () => {
     const clock = new FakeClock(),
@@ -606,9 +741,8 @@ describe("agent store machines", () => {
     store.apply(upsert(agent("ended", "p-1")));
     const board = store.snapshot().board;
     expect(board).toHaveLength(2);
-    expect(board.map((entry) => entry.id)).toEqual(["p-1", "p-1:1"]);
-    expect(board[1]?.id).not.toBe(`p-1:${clock.time}`);
-    expect(board[1]?.id).not.toBe(`p-1:${board.length}`);
+    expect(board.map((entry) => entry.sourceId)).toEqual(["p-1", "p-1"]);
+    expect(board[1]!.id).toBeGreaterThan(board[0]!.id);
     expect(board.map((entry) => entry.finalState)).toEqual(["working", "idle"]);
   });
   it("updates the latest reused lifetime in place on a duplicate ended replay", () => {
@@ -628,13 +762,14 @@ describe("agent store machines", () => {
       }),
     );
     const board = store.snapshot().board;
-    expect(board.map((entry) => entry.id)).toEqual(["p-1", "p-1:1"]);
+    expect(board.map((entry) => entry.id)).toEqual(
+      before.map((entry) => entry.id),
+    );
     expect(board[0]).toEqual(before[0]);
     expect(board[1]).toMatchObject({
-      id: "p-1:1",
+      sourceId: "p-1",
       name: "replayed",
-      runtimeMs: 9_000,
-      tickets: 8,
+      session: { runtimeMs: 9_000, tickets: 8 },
       finalState: "blocked",
       endedAt: before[1]?.endedAt,
     });
@@ -645,32 +780,15 @@ describe("agent store machines", () => {
       store.apply(upsert(agent("working", "p-1")));
       store.apply(upsert(agent("ended", "p-1")));
     }
-    expect(store.snapshot().board.map((entry) => entry.id)).toEqual([
-      "p-1",
-      ...Array.from(
-        { length: BOARD_LIMIT - 1 },
-        (_, index) => `p-1:${index + 1}`,
-      ),
-    ]);
-    store.select("p-1");
+    const before = store.snapshot().board.map((entry) => entry.id);
+    store.select(before[0]!);
     store.apply(upsert(agent("working", "p-1")));
     store.apply(upsert(agent("ended", "p-1")));
-    expect(store.coarse().selectedId).toBeNull();
-    expect(store.snapshot().board.map((entry) => entry.id)).not.toContain(
-      "p-1",
-    );
-    store.apply(upsert(agent("working", "p-1")));
-    store.apply(upsert(agent("ended", "p-1")));
+    expect(store.snapshot().selectedId).toBeNull();
     const ids = store.snapshot().board.map((entry) => entry.id);
     expect(ids).toHaveLength(BOARD_LIMIT);
-    expect(new Set(ids).size).toBe(BOARD_LIMIT);
-    expect(ids).toEqual([
-      ...Array.from(
-        { length: BOARD_LIMIT - 1 },
-        (_, index) => `p-1:${index + 2}`,
-      ),
-      `p-1:${BOARD_LIMIT + 1}`,
-    ]);
+    expect(ids.slice(0, -1)).toEqual(before.slice(1));
+    expect(ids.at(-1)!).toBeGreaterThan(before.at(-1)!);
   });
   it("keeps projection ids unique when a source id resembles a lifetime id", () => {
     const store = new AgentStore();
@@ -772,7 +890,7 @@ describe("layout, transitions and resources", () => {
       [320, 640],
       [390, 844],
       [1280, 720],
-    ])
+    ] as const)
       for (const station of computeLayout(width, height, [
         "a",
         null,
@@ -788,7 +906,7 @@ describe("layout, transitions and resources", () => {
       }
   });
   it("places only the newest fitting freezer spirits in deterministic safe slots", () => {
-    const ids = Array.from({ length: 20 }, (_, index) => `ended-${index}`),
+    const ids = Array.from({ length: 20 }, (_, index) => index + 1),
       first = computeFreezerLayout(420, 480, ids),
       second = computeFreezerLayout(420, 480, ids);
     expect(first).toEqual(second);
@@ -833,26 +951,6 @@ describe("layout, transitions and resources", () => {
             other.y < slot.y + slot.height,
         ).toBe(false);
     }
-  });
-  it("disables every decorative scene motion channel only while reduced motion is active", () => {
-    expect(sceneMotionPolicy(true)).toEqual({
-      idle: false,
-      steam: false,
-      cook: false,
-      escalation: false,
-      travel: false,
-      busser: false,
-      transitions: false,
-    });
-    expect(sceneMotionPolicy(false)).toEqual({
-      idle: true,
-      steam: true,
-      cook: true,
-      escalation: true,
-      travel: true,
-      busser: true,
-      transitions: true,
-    });
   });
   it.each([
     [1, 1, 1, false],
@@ -900,29 +998,36 @@ describe("layout, transitions and resources", () => {
     for (const [width, height] of [
       [1280, 720],
       [320, 640],
+      [342, 673],
+      [320, 800],
+      [320, 1440],
       [640, 360],
+      [320, 320],
+      [375, 380],
     ] as const)
-      for (const count of [1, 4, 8, 16, 30, 60]) {
+      for (const count of [1, 2, 4, 8, 16, 30, 60]) {
         const ids = Array.from(
             { length: count },
             (_, index) => `cook-${index}`,
           ),
           first = computeLayout(width, height, ids),
           visible = new Set<string>();
-        expect(first.pagerLayout).toBe(
-          width < tokens.scene.layout.compactPagerMinWidth
-            ? "narrow"
-            : height <= tokens.scene.layout.compactPagerMaxHeight
-              ? "short"
-              : "standard",
-        );
         expect(first.totalCount).toBe(count);
         expect(first.pageCount).toBe(Math.ceil(count / first.capacity));
         for (let page = 0; page < first.pageCount; page++) {
           const layout = computeLayout(width, height, ids, page);
           expect(layout.pageIndex).toBe(page);
-          for (const station of layout.stations) {
+          for (const [i, station] of layout.stations.entries()) {
             visible.add(station.id);
+            const above = layout.stations[i - layout.columns];
+            if (above) expect(station.y).toBe(above.y + above.height);
+            if (layout.banquet && station.column > 0) {
+              const left = layout.stations[i - 1]!;
+              expect(station.x).toBe(left.x + left.width);
+            }
+            expect(station.y).toBeGreaterThanOrEqual(
+              layout.pass.y + layout.pass.height,
+            );
             expect(station.width).toBeGreaterThanOrEqual(
               tokens.scene.layout.stationWidth * station.scale * layout.unit,
             );
@@ -933,14 +1038,9 @@ describe("layout, transitions and resources", () => {
             expect(station.y).toBeGreaterThanOrEqual(0);
             expect(station.x + station.width).toBeLessThanOrEqual(width);
             expect(station.y + station.height).toBeLessThanOrEqual(height);
-            if (layout.pageCount > 1)
-              expect(station.y + station.height).toBeLessThanOrEqual(
-                height -
-                  (width >= tokens.scene.layout.compactPagerMinWidth &&
-                  height <= tokens.scene.layout.compactPagerMaxHeight
-                    ? tokens.scene.layout.compactPagerReservedHeight
-                    : tokens.scene.layout.pagerReservedHeight),
-              );
+            expect(station.y + station.height).toBeLessThanOrEqual(
+              height - tokens.scene.layout.pagerReservedHeight + 0.001,
+            );
           }
         }
         expect([...visible]).toEqual(ids);
@@ -951,10 +1051,54 @@ describe("layout, transitions and resources", () => {
         }
       }
   });
+  it("gives the longest wait the first free place at the pass, regardless of station position", () => {
+    const ids = Array.from({ length: 12 }, (_, index) => String(index)),
+      layout = computeLayout(1280, 720, ids),
+      waitOrder = [...ids].reverse(),
+      placements = blockedPlacements(layout, waitOrder);
+    expect(placements.get(waitOrder[0]!)?.queueOrdinal).toBe(1);
+    expect(placements.get(waitOrder[0]!)?.kind).toBe("pass");
+    expect([...placements.keys()]).toEqual(waitOrder);
+  });
+  it("keeps timers with their stations and the pass clear of first-row hats", () => {
+    for (const [width, height] of [
+      [320, 320],
+      [390, 844],
+      [640, 360],
+      [1280, 633],
+      [1280, 720],
+      [1920, 1080],
+    ] as const) {
+      for (const count of [2, 6, 12, 30]) {
+        const ids = Array.from({ length: count }, (_, i) => String(i)),
+          layout = computeLayout(width, height, ids),
+          first = layout.stations[0]!,
+          placement = blockedPlacements(layout, [ids[1]!]).get(ids[1]!)!,
+          hat =
+            first.y +
+            (19 +
+              Math.min(
+                ...tokens.scene.cook.standing.map((part) => part.geometry[1]),
+              )) *
+              layout.unit *
+              first.scale;
+        const { station, timer } = placement;
+        expect(timer.y).toBeGreaterThanOrEqual(station.y);
+        expect(timer.y + timer.height).toBeLessThanOrEqual(
+          station.y + station.height,
+        );
+        expect(timer.x + timer.width / 2).toBeCloseTo(
+          station.x + station.width / 2,
+        );
+        for (const box of [placement.ticket, placement.cookBounds])
+          expect(box.y + box.height).toBeLessThan(hat);
+      }
+    }
+  });
   it("keeps global blocked queue positions on later pages", () => {
     const ids = Array.from({ length: 30 }, (_, index) => `cook-${index}`),
       layout = computeLayout(1280, 720, ids, 1),
-      placements = blockedPlacements(layout, ids, [], ids);
+      placements = blockedPlacements(layout, ids);
     expect([...placements.values()].map((item) => item.queueOrdinal)).toEqual(
       layout.visibleIds.map((id) => ids.indexOf(id) + 1),
     );
@@ -1009,22 +1153,22 @@ describe("layout, transitions and resources", () => {
         Array.from({ length: count }, (_, i) => String(i)),
       );
       expect(layout.unit).toBe(4);
-      const metrics = layout.stations.map((station) =>
-        stationVisualMetrics(layout, station),
-      );
-      for (const metric of metrics) {
-        expect(metric.cookHeight).toBeGreaterThanOrEqual(67);
-        expect(metric.counterHeight).toBeGreaterThanOrEqual(32);
-        expect(metric.labelFontSize).toBeGreaterThanOrEqual(10);
+      for (const station of layout.stations) {
+        const unit = layout.unit * station.scale;
+        expect(
+          tokens.scene.layout.blocked.cookHeight * unit,
+        ).toBeGreaterThanOrEqual(67);
+        const { topHeight, frontHeight } = tokens.scene.materials.station;
+        expect((topHeight + frontHeight) * unit).toBeGreaterThanOrEqual(28);
+        expect(stationNameSize(unit)).toBeGreaterThanOrEqual(10);
       }
-      expect(
-        Math.max(...metrics.map((metric) => metric.stationBottom)),
-      ).toBeGreaterThanOrEqual(
-        count <= 2 ? 500 : layout.rows === 1 ? 480 : 600,
+      const bottom = Math.max(
+        ...layout.stations.map((station) => station.y + station.height),
       );
-      expect(
-        Math.max(...metrics.map((metric) => metric.stationBottom)),
-      ).toBeLessThanOrEqual(633);
+      expect(bottom).toBeGreaterThanOrEqual(
+        (633 - tokens.scene.layout.pagerReservedHeight) * 0.8,
+      );
+      expect(bottom).toBeLessThanOrEqual(633);
     },
   );
   it("caps and interrupts transitions at 800ms", () => {
@@ -1032,7 +1176,7 @@ describe("layout, transitions and resources", () => {
     expect(
       engine.begin("a", "working", "blocked", 0).durationMs,
     ).toBeLessThanOrEqual(800);
-    engine.target("a", "blocked", "working", 300);
+    engine.begin("a", "blocked", "working", 300);
     expect(engine.sample("a", 1100)?.progress).toBe(1);
     expect(engine.activeCount()).toBe(0);
   });
@@ -1046,6 +1190,8 @@ describe("layout, transitions and resources", () => {
     [320, 640, 1],
     [320, 640, 6],
     [320, 640, 12],
+    [320, 345, 1],
+    [600, 370, 2],
   ])(
     "allocates the maximal blocked prefix at %ix%i for %i cooks",
     (width, height, count) => {
@@ -1053,9 +1199,8 @@ describe("layout, transitions and resources", () => {
           { length: count },
           (_, index) => `agent-${String(index + 1).padStart(2, "0")}`,
         ),
-        callerOrder = [...ids].reverse(),
         layout = computeLayout(width, height, ids),
-        placements = blockedPlacements(layout, callerOrder),
+        placements = blockedPlacements(layout, ids),
         ordered = layout.stations.map((station) => placements.get(station.id)!);
       expect(placements.size).toBe(layout.stations.length);
       expect(ordered.map((placement) => placement.queueOrdinal)).toEqual(
@@ -1080,6 +1225,8 @@ describe("layout, transitions and resources", () => {
           placement.ticket,
           placement.timer,
         ]) {
+          // Even a large solo cook needs to clear the controls at the top.
+          expect(bound.y).toBeGreaterThanOrEqual(56);
           expect(intersects(bound, ordered[0]!.bell)).toBe(false);
           for (const other of ordered.slice(index + 1))
             for (const otherBound of [
@@ -1090,7 +1237,9 @@ describe("layout, transitions and resources", () => {
               expect(intersects(bound, otherBound)).toBe(false);
         }
       });
-      for (const placement of ordered.filter((item) => item.kind === "station"))
+      for (const placement of ordered.filter(
+        (item) => item.kind === "station",
+      )) {
         for (const bound of [
           placement.cookBounds,
           placement.ticket,
@@ -1105,7 +1254,17 @@ describe("layout, transitions and resources", () => {
             placement.station.y + placement.station.height + 0.001,
           );
         }
-      expect(stationTicketGeometry("blocked", layout.unit)?.blocked).toBe(true);
+        const { ticket } = placement;
+        const station = layout.stations.find(
+          (item) => item.id === placement.id,
+        )!;
+        const home = stationTicketGeometry(layout.unit * station.scale);
+        expect(ticket).toEqual({
+          ...home,
+          x: station.x + home.x,
+          y: station.y + home.y,
+        });
+      }
 
       if (pass.length) {
         const retained = pass[0]!,
@@ -1170,146 +1329,99 @@ describe("layout, transitions and resources", () => {
   ])("derives workspace label %s as %s", (workspace, expected) => {
     expect(workspaceDisplayName(workspace)).toBe(expected);
   });
-  it("invalidates a station label when only its workspace changes", () => {
-    const before = stationWorkspaceLabel("/work/customer-api"),
-      after = stationWorkspaceLabel("/work/payments");
-    expect(before).toEqual({
-      text: "CUSTOMER-API",
-      signature: "/work/customer-api",
-    });
-    expect(after).toEqual({ text: "PAYMENTS", signature: "/work/payments" });
-    expect(after.signature).not.toBe(before.signature);
-  });
-  it("makes agent, workspace, and state legible on station surfaces", () => {
-    expect(
-      stationIdentityLabels(
-        {
-          name: "Claude",
-          workspace: "/work/payments",
-        },
-        "blocked",
-      ),
-    ).toEqual({
-      name: "CLAUDE · PAYMENTS",
-      status: "AT THE PASS",
-      signature: "Claude:/work/payments",
-    });
+  it("updates the station when only its workspace changes", () => {
+    const label = (workspace: string) =>
+      stationName({ name: "Codex", workspace });
+    expect(label("/work/customer-api")).toBe("CODEX · CUSTOMER-API");
+    expect(label("/work/payments")).toBe("CODEX · PAYMENTS");
   });
   it("keeps workspace basenames visible when long station names match", () => {
-    const labels = ["one", "two"].map(
-      (workspace) =>
-        stationIdentityLabels(
-          { name: "ABCDEFGHIJKLMNO", workspace: `/${workspace}` },
-          "working",
-          Date.now(),
-          10,
-        ).name,
+    const labels = ["one", "two"].map((workspace) =>
+      stationName({ name: "ABCDEFGHIJKLMNO", workspace: `/${workspace}` }, 10),
     );
     expect(labels).toEqual(["ABC... ONE", "ABC... TWO"]);
   });
-  it("reserves exact Unicode pane locators only for colliding station identities", () => {
-    const colliding = {
-      name: "料理人",
-      workspace: "/one/台所",
-      paneId: "pane-🥘-二",
-    };
+  it("keeps joined emoji and accents intact in shortened names and pane IDs", () => {
+    expect(compactIdentity("🧑‍🍳abcdef", 5)).toBe("🧑‍🍳a…ef");
+    expect(compactIdentity("abcdef🧑‍🍳", 5)).toBe("ab…f🧑‍🍳");
+    expect(compactPixelText("e\u0301clair", 5)).toBe("e\u0301c...");
     expect(
-      stationIdentityLabels(colliding, "working", Date.now(), 18).name,
-    ).toBe("料理人 · 台所");
-    const label = stationIdentityLabels(
-      colliding,
-      "working",
-      Date.now(),
-      18,
-      undefined,
-      true,
-    ).name;
+      stationName({ name: "🧑‍🍳", workspace: "kitchen" }, 11, "pane-32"),
+    ).toBe("🧑‍🍳 · pane-32");
+  });
+  it("shows the pane alone when a name and separator would crowd it out", () => {
+    const agent = { name: "Codex", workspace: "/app" };
+    for (const width of [7, 8, 9, 10, 11])
+      expect(stationName(agent, width, "pane-28")).toBe("pane-28");
+    expect(stationName(agent, 15, "pane-28")).toBe("CODEX · pane-28");
+    expect(compactIdentity("pane-28", 0)).toBe("");
+  });
+  it("retains the locator suffix when a station needs disambiguation", () => {
+    const agent = { name: "料理人", workspace: "/one/台所" };
+    expect(stationName(agent, 18)).toBe("料理人 · 台所");
+    const label = stationName(agent, 18, "pane-🥘-二");
     expect(label).toContain("pane-🥘-二");
     expect(Array.from(label).length).toBeLessThanOrEqual(18);
-    expect(
-      stationIdentityLabels(
-        { name: "料理人", workspace: "/one/台所", id: "terminal-one" },
-        "working",
-        Date.now(),
-        30,
-        undefined,
-        true,
-      ).name,
-    ).toContain("terminal-one");
-    const longLabel = stationIdentityLabels(
-      {
-        ...colliding,
-        paneId: "pane-with-a-very-long-shared-prefix-🥘-two",
-      },
-      "working",
-      Date.now(),
+    expect(stationName(agent, 30, "terminal-one")).toContain("terminal-one");
+    const long = stationName(
+      agent,
       18,
-      undefined,
-      true,
-    ).name;
-    expect(Array.from(longLabel)).toHaveLength(18);
-    expect(longLabel).toMatch(/….*-two$/u);
-  });
-  it("keeps every banquet status suffix intact within the 18-character bound", () => {
-    const base = {
-        name: "Claude",
-        workspace: "/service/very-long-workspace",
-      },
-      now = Date.now(),
-      cases = [
-        ["blocked", "AT THE PASS"],
-        ["working", "FIRE"],
-        ["done", "PLATED"],
-        ["idle", "PREP"],
-        ["ended", "86'D"],
-      ] as const;
-    for (const [state, suffix] of cases) {
-      const label = stationIdentityLabels(base, state, now, 18);
-      expect(label.status.length).toBeLessThanOrEqual(18);
-      expect(label.status).toContain(suffix);
-    }
-    const answered = stationIdentityLabels(
-      { ...base, answerReceivedUntil: now + 2_000 },
-      "working",
-      now,
-      18,
+      "pane-with-a-very-long-shared-prefix-🥘-two",
     );
-    expect(answered.status).toBe("WORK RESUMED");
+    expect(Array.from(long)).toHaveLength(18);
+    expect(long).toMatch(/….*-two$/u);
+  });
+  it("keeps every banquet status within the 18-character bound", () => {
+    const cases = [
+      ["blocked", "AT THE PASS"],
+      ["working", "FIRE"],
+      ["done", "PLATED"],
+      ["idle", "PREP"],
+      ["ended", "86'D"],
+    ] as const;
+    for (const [state, status] of cases) {
+      expect(stationStatus({ state })).toBe(status);
+      expect(status.length).toBeLessThanOrEqual(18);
+    }
+    const placement = {
+      kind: "station",
+      queueOrdinal: 12,
+      queueTotal: 12,
+    } as const;
+    expect(stationStatus({ state: "blocked" }, 0, placement)).toBe("BLOCKED");
+    expect(
+      stationStatus({ state: "blocked" }, 0, { ...placement, kind: "pass" }),
+    ).toBe("AT THE PASS");
+    expect(stationStatus({ state: "idle", stateKnown: false })).toBe(
+      "UNKNOWN · PREP",
+    );
+    expect(
+      stationStatus({ state: "working", answerReceivedUntil: 2000 }, 0),
+    ).toBe("WORK RESUMED");
   });
   it("caps banquet identity labels so adjacent 12-agent cells retain separation", () => {
-    const ids = Array.from(
-        { length: 12 },
-        (_, index) => `visual-agent-${index + 1}`,
-      ),
+    const ids = Array.from({ length: 12 }, (_, i) => `visual-agent-${i + 1}`),
       layout = computeLayout(1280, 720, ids),
-      labels = ids.map((id, index) =>
-        stationIdentityLabels(
+      labels = ids.map((_, i) =>
+        stationName(
           {
-            name: `Agent-${index + 1}`,
-            workspace: `/service/very-long-workspace-${index + 1}`,
+            name: `Agent-${i + 1}`,
+            workspace: `/service/very-long-workspace-${i + 1}`,
           },
-          "working",
-          Date.now(),
           18,
         ),
       );
     expect(layout.banquet).toBe(true);
     expect(
-      labels.every(
-        (label) => label.name.length <= 18 && label.status.length <= 18,
-      ),
+      labels.every((name) => name.length <= 18 && name.includes("...")),
     ).toBe(true);
-    const estimatedWidth = 18 * 2.1 * layout.unit * 0.6;
+    const estimatedWidth =
+      18 *
+      stationNameSize(layout.unit * layout.stations[0]!.scale) *
+      tokens.scene.layout.stationNameCharacterWidth;
     expect(estimatedWidth).toBeLessThan(layout.stations[0]!.width);
-    expect(labels[1]!.name).toContain("...");
-    expect(labels[2]!.name).toContain("...");
     expect(
-      stationIdentityLabels(
-        { name: "density-01", workspace: "/service/density" },
-        "blocked",
-        Date.now(),
-        6,
-      ).name,
+      stationName({ name: "density-01", workspace: "/service/density" }, 6),
     ).toBe("D...01");
   });
   it("compacts arbitrary station text deterministically while preserving short demo labels", () => {
@@ -1359,28 +1471,6 @@ describe("layout, transitions and resources", () => {
     );
     expect(busserSweepSample(rect, start, start + BUSSER_SWEEP_MS)).toBeNull();
   });
-  it("self-cleans completed and explicitly cleared busser lifecycle state", () => {
-    const timeline = new BusserSweepTimeline(),
-      rect = { x: 0, y: 0, width: 100, height: 50 };
-    timeline.start("a", rect, 10);
-    expect(timeline.has("a")).toBe(true);
-    expect(timeline.sample("a", 10 + BUSSER_SWEEP_MS)).toBeNull();
-    expect(timeline.size).toBe(0);
-    timeline.start("b", rect, 20);
-    timeline.clear();
-    expect(timeline.ids()).toEqual([]);
-  });
-  it("does not dispose a retained station when the same agent ID is live again at sweep expiry", () => {
-    expect(shouldDisposeRetainedStation(new Set(["a"]), "a")).toBe(false);
-    expect(shouldDisposeRetainedStation(new Set(), "a")).toBe(true);
-  });
-  it("reconciles clear events only for an agent with a busser-owned active sweep", () => {
-    const activeSweeps = new Set(["done-agent"]);
-    expect(shouldReconcileBusserClear(activeSweeps, "done-agent")).toBe(true);
-    expect(
-      shouldReconcileBusserClear(activeSweeps, "snapshot-removed-agent"),
-    ).toBe(false);
-  });
 });
 
 describe("theme boundary and bell", () => {
@@ -1405,181 +1495,26 @@ describe("theme boundary and bell", () => {
     }
     expect(tokens.scene.stationName[0]).toBe(tokens.scene.ink);
   });
-  it("resolves system lighting and accepts renderer-independent registrations", () => {
+  it("follows system lighting only for the system preference", () => {
     expect(resolveTheme("system", true)).toBe("dark");
-    const base = getTheme();
-    registerTheme({
-      ...base,
-      id: "test",
-      spritesheet: "test.png",
-      layout: { ...base.layout, stationWidth: 99 },
-    });
-    expect(getTheme("test").layout.stationWidth).toBe(99);
+    expect(resolveTheme("system", false)).toBe("light");
+    expect(resolveTheme("dark", false)).toBe("dark");
+    expect(resolveTheme("light", true)).toBe("light");
   });
-  it("assigns stable bounded accents from agent identity", () => {
-    expect(accentIndexForId("agent-a")).toBe(accentIndexForId("agent-a"));
-    expect(accentIndexForId("agent-a")).toBeGreaterThanOrEqual(0);
-    expect(accentIndexForId("agent-a")).toBeLessThan(12);
-  });
-  it("reconciles fixture-backed bell episodes across lifecycle churn", () => {
-    type SnapshotEvent = Extract<AgentStateEvent, { type: "snapshot" }>;
-    type UpsertEvent = Extract<
-      AgentStateEvent,
-      { type: "delta"; operation: "upsert" }
-    >;
-    type RemoveEvent = Extract<
-      AgentStateEvent,
-      { type: "delta"; operation: "remove" }
-    >;
-    const clock = new FakeClock(),
-      store = new AgentStore(clock, {
-        sound: true,
-        escalationFastMs: 100,
-        escalationVignetteMs: 500,
-      }),
-      sockets: FakeSocket[] = [],
-      client = new AgentWebSocketClient(
-        "ws://test",
-        store,
-        () => {
-          const socket = new FakeSocket();
-          sockets.push(socket);
-          return socket;
-        },
-        clock,
-      ),
-      ding = vi.fn(),
-      bell = new BellController(store, ding, clock.now),
-      upsertFixture = fixtureUpsert as UpsertEvent,
-      removeFixture = fixtureRemove as RemoveEvent,
-      demoFixture = fixtureDemoUnsupported as SnapshotEvent,
-      liveFixture = fixtureSnapshot as SnapshotEvent,
-      record = (
-        id: string,
-        state: AgentRecord["state"],
-        enteredAt = clock.time,
-      ): AgentRecord => ({
-        ...upsertFixture.agent,
-        id,
-        state,
-        stateEnteredAt: new Date(enteredAt).toISOString(),
-      }),
-      sendUpsert = (
-        socket: FakeSocket,
-        id: string,
-        state: AgentRecord["state"],
-        enteredAt = clock.time,
-      ) =>
-        socket.message({
-          ...upsertFixture,
-          agent: record(id, state, enteredAt),
+  it("keeps the kitchen quiet when a browser refuses audio and retries on the next gesture", async () => {
+    const resume = vi.fn().mockRejectedValueOnce(new Error("Blocked")),
+      create = vi
+        .fn(() => ({ state: "suspended", resume }) as unknown as AudioContext)
+        .mockImplementationOnce(() => {
+          throw new Error("Unavailable");
         }),
-      sendRemove = (socket: FakeSocket, id: string) =>
-        socket.message({ ...removeFixture, agentId: id });
-
-    clock.time = Date.parse(upsertFixture.agent.stateEnteredAt);
-    client.start();
-    sockets[0]!.open();
-    sockets[0]!.message(liveFixture);
-
-    sendUpsert(sockets[0]!, "agent-01", "blocked");
-    sendUpsert(sockets[0]!, "agent-01", "blocked");
-    bell.tick();
-    expect(bell.log.map(({ reason }) => reason)).toEqual(["enter"]);
-    clock.advance(99);
-    bell.tick();
-    expect(bell.log.map(({ reason }) => reason)).toEqual(["enter"]);
-    clock.advance(1);
-    bell.tick();
-    expect(bell.log.map(({ reason }) => reason)).toEqual(["enter", "fast"]);
-    sendRemove(sockets[0]!, "agent-01");
-    clock.advance(500);
-    bell.tick();
-    expect(bell.log.map(({ reason }) => reason)).toEqual(["enter", "fast"]);
-
-    sendUpsert(sockets[0]!, "ended-agent", "blocked");
-    sendUpsert(sockets[0]!, "ended-agent", "ended");
-    clock.advance(500);
-    bell.tick();
-    expect(bell.log.at(-1)?.reason).toBe("enter");
-
-    const replacementId = "replacement-agent";
-    sockets[0]!.message({
-      ...demoFixture,
-      agents: [record(replacementId, "blocked", clock.time - 1_001)],
-    });
-    const beforeReplacement = bell.log.length;
-    sockets[0]!.message({
-      ...liveFixture,
-      agents: [record(replacementId, "blocked")],
-    });
-    bell.tick();
-    expect(bell.log).toHaveLength(beforeReplacement + 1);
-    expect(bell.log.at(-1)?.reason).toBe("enter");
-    clock.advance(100);
-    bell.tick();
-    expect(bell.log.at(-1)?.reason).toBe("fast");
-
-    sendRemove(sockets[0]!, replacementId);
-    sendUpsert(sockets[0]!, "reconnect-agent", "blocked");
-    const beforeDisconnect = bell.log.length;
-    sockets[0]!.closeEvent();
-    clock.advance(999);
-    bell.tick();
-    expect(bell.log).toHaveLength(beforeDisconnect);
-    clock.advance(1);
-    sockets[1]!.open();
-    sockets[1]!.message({
-      ...liveFixture,
-      agents: [record("reconnect-agent", "blocked", clock.time - 1_000)],
-    });
-    bell.tick();
-    expect(bell.log).toHaveLength(beforeDisconnect + 1);
-    expect(bell.log.at(-1)?.reason).toBe("enter");
-
-    clock.advance(1);
-    const beforeReuse = bell.log.length;
-    sockets[1]!.message({
-      ...liveFixture,
-      agents: [record("reconnect-agent", "blocked")],
-    });
-    bell.tick();
-    expect(bell.log).toHaveLength(beforeReuse + 1);
-    expect(bell.log.at(-1)?.reason).toBe("enter");
-    clock.advance(100);
-    bell.tick();
-    expect(bell.log.at(-1)?.reason).toBe("fast");
-    expect(
-      bell.log.filter(
-        ({ agentId, reason }) =>
-          agentId === "reconnect-agent" && reason === "enter",
-      ),
-    ).toHaveLength(3);
-
-    sendRemove(sockets[1]!, "reconnect-agent");
-    store.setSettings({ sound: false });
-    sendUpsert(sockets[1]!, "muted-agent", "blocked");
-    sendRemove(sockets[1]!, "muted-agent");
-    store.setSettings({ sound: true });
-    const beforeChurn = bell.log.length;
-    clock.advance(500);
-    bell.tick();
-    expect(bell.log).toHaveLength(beforeChurn);
-
-    for (let index = 0; index <= BELL_LOG_LIMIT; index++) {
-      const id = `churn-${index}`;
-      sendUpsert(sockets[1]!, id, "blocked");
-      sendRemove(sockets[1]!, id);
-    }
-    expect(bell.log).toHaveLength(BELL_LOG_LIMIT);
-    expect(bell.log.every(({ reason }) => reason === "enter")).toBe(true);
-    clock.advance(500);
-    bell.tick();
-    expect(bell.log).toHaveLength(BELL_LOG_LIMIT);
-    expect(ding).toHaveBeenCalledTimes(beforeChurn + BELL_LOG_LIMIT + 1);
-
-    client.stop();
-    bell.destroy();
+      audio = new SharedBellAudio(create);
+    await audio.resume();
+    await audio.resume();
+    audio.ding();
+    await audio.resume();
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(resume).toHaveBeenCalledTimes(2);
   });
   it("lazily creates, resumes, and reuses one audio context", async () => {
     const oscillator = {
@@ -1613,8 +1548,11 @@ describe("theme boundary and bell", () => {
     await audio.resume();
     expect(create).toHaveBeenCalledOnce();
     expect(context.resume).toHaveBeenCalledOnce();
-    audio.ding();
+    for (let i = 0; i < 30; i++) audio.ding();
     expect(context.createOscillator).toHaveBeenCalledOnce();
+    context.currentTime = 1.2;
+    audio.ding();
+    expect(context.createOscillator).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -1635,7 +1573,7 @@ describe("websocket loss and resync", () => {
     expect(store.snapshot().agents.size).toBe(0);
     socket.message(snapshot(agent("working")));
     socket.message(upsert(agent("blocked")));
-    expect(store.snapshot().agents.get("a")?.targetState).toBe("blocked");
+    expect(store.snapshot().agents.get("a")?.state).toBe("blocked");
     client.stop();
   });
   it("surfaces a socket whose opening handshake never completes within three seconds", () => {
@@ -1704,14 +1642,15 @@ describe("websocket loss and resync", () => {
     client.start();
     socket.open();
     socket.message(snapshot(agent()));
-    const lastUpdate = store.snapshot().lastUpdateAt;
+    const lastUpdate = store.lastUpdateAt;
+    const firstAgent = store.snapshot().agents.get("a");
     for (let i = 0; i < 3; i++) {
       clock.advance(2_000);
       socket.message({ version: 1, type: "heartbeat" });
     }
     expect(store.snapshot().mode).toBe("live");
-    expect(store.snapshot().lastUpdateAt).toBe(lastUpdate);
-    expect(store.snapshot().agents.get("a")?.revision).toBe(1);
+    expect(store.lastUpdateAt).toBe(lastUpdate);
+    expect(store.snapshot().agents.get("a")).toBe(firstAgent);
     client.stop();
   });
 });

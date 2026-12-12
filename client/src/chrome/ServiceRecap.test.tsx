@@ -43,13 +43,6 @@ const snapshot = (
     agents,
     workspaces,
   });
-function openRecap() {
-  const details = screen.getByLabelText("Service recap")
-    .parentElement as HTMLDetailsElement;
-  details.open = true;
-  fireEvent(details, new Event("toggle"));
-  return details;
-}
 const labels = () =>
   screen.getAllByRole("rowheader").map((row) => row.textContent);
 const selectScope = (name: string) =>
@@ -59,23 +52,37 @@ const selectScope = (name: string) =>
     },
   });
 
+it("explains simultaneous waits without showing single-page controls", () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(10_000);
+  const store = new AgentStore();
+  snapshot(
+    store,
+    ["a", "b"].map((id) => ({ ...agent(id), state: "blocked" })),
+  );
+  vi.setSystemTime(310_000);
+  render(<ServiceRecap store={store} />);
+  expect(screen.getByText("10m 0s")).toBeTruthy();
+  expect(screen.getByText(/across (all )?cooks/i)).toBeTruthy();
+  expect(screen.queryByRole("navigation", { name: "Recap pages" })).toBeNull();
+});
+
 it("recap agent labels remain stable through join leave and paging", () => {
   const store = new AgentStore();
   const agents = Array.from({ length: 24 }, (_, i) =>
     agent(`terminal-${String(i).padStart(2, "0")}`, i % 2 ? "two" : "one"),
   );
-  snapshot(store, [agents[0]]);
-  const view = render(<ServiceRecap store={store} coarse={store.coarse()} />);
-  const details = openRecap();
+  snapshot(store, agents.slice(0, 1));
+  const view = render(<ServiceRecap store={store} />);
   expect(labels()).toEqual(["Cook (terminal-00)"]);
   snapshot(store, [...agents].reverse());
-  view.rerender(<ServiceRecap store={store} coarse={store.coarse()} />);
+  view.rerender(<ServiceRecap store={store} />);
   expect(labels()).toEqual(agents.slice(0, 20).map((a) => `Cook (${a.id})`));
   fireEvent.click(screen.getByText("Next"));
   expect(labels()).toEqual(agents.slice(20).map((a) => `Cook (${a.id})`));
-  snapshot(store, [...agents.slice(0, 23), { ...agents[23], state: "ended" }]);
+  snapshot(store, [...agents.slice(0, 23), { ...agents[23]!, state: "ended" }]);
   snapshot(store, agents.slice(0, 23));
-  view.rerender(<ServiceRecap store={store} coarse={store.coarse()} />);
+  view.rerender(<ServiceRecap store={store} />);
   expect(labels()).toEqual(agents.slice(20).map((a) => `Cook (${a.id})`));
   expect(screen.getAllByRole("row").at(-1)?.textContent).toContain("1");
   selectScope("one");
@@ -85,12 +92,11 @@ it("recap agent labels remain stable through join leave and paging", () => {
   fireEvent.change(screen.getByLabelText("Recap workspace"), {
     target: { value: "0" },
   });
-  details.open = false;
-  fireEvent(details, new Event("toggle"));
-  openRecap();
+  view.rerender(<></>);
+  view.rerender(<ServiceRecap store={store} />);
   expect(labels()[0]).toBe("Cook (terminal-00)");
-  snapshot(store, [{ ...agents[0], name: "Renamed" }, ...agents.slice(1, 23)]);
-  view.rerender(<ServiceRecap store={store} coarse={store.coarse()} />);
+  snapshot(store, [{ ...agents[0]!, name: "Renamed" }, ...agents.slice(1, 23)]);
+  view.rerender(<ServiceRecap store={store} />);
   fireEvent.click(screen.getByText("Next"));
   expect(labels()).toContain("Renamed (terminal-00)");
   // Evict old observations without evicting the live survivor's identity.
@@ -102,7 +108,7 @@ it("recap agent labels remain stable through join leave and paging", () => {
       operation: "upsert",
       agent: { ...agent(`departed-${i}`), state: "ended" },
     });
-  view.rerender(<ServiceRecap store={store} coarse={store.coarse()} />);
+  view.rerender(<ServiceRecap store={store} />);
   selectScope("two");
   expect(labels()).toContain("Cook (terminal-01)");
   expect(labels().length).toBeLessThanOrEqual(20);
@@ -134,12 +140,11 @@ it("recap option labels use linear work for thousands of retained scopes", () =>
   );
   const normalize = vi.spyOn(geometry, "workspaceDisplayName");
   const summarize = vi.spyOn(store, "recapSummary");
-  const view = render(<ServiceRecap store={store} coarse={store.coarse()} />);
-  openRecap();
+  const view = render(<ServiceRecap store={store} />);
   const options = screen.getAllByRole("option");
   expect(options).toHaveLength(RECAP_LIMIT + 3);
-  expect(options[1].textContent).toBe("unique");
-  expect(options[2].textContent).toBe("shared (w1)");
+  expect(options[1]?.textContent).toBe("unique");
+  expect(options[2]?.textContent).toBe("shared (w1)");
   expect(options.at(-2)?.textContent).toBe("Unavailable identity");
   expect(options.at(-1)?.textContent).toBe("shared (__missing__)");
   expect(normalize).toHaveBeenCalledTimes(RECAP_LIMIT + 2);
@@ -154,12 +159,13 @@ it("recap option labels use linear work for thousands of retained scopes", () =>
   expect(labels()).toEqual(["Cook (a1)"]);
   normalize.mockClear();
   summarize.mockClear();
-  view.rerender(<ServiceRecap store={store} coarse={store.coarse()} />);
+  view.rerender(<ServiceRecap store={store} />);
   expect(
     (screen.getByLabelText("Recap workspace") as HTMLSelectElement).value,
   ).toBe("2");
-  expect(summarize.mock.calls.map(([scope]) => scope)).toEqual([null, "w1"]);
-  expect(normalize).toHaveBeenCalledTimes(RECAP_LIMIT + 2);
+  // Repainting an unchanged snapshot should not rebuild 4,096 labels.
+  expect(summarize).not.toHaveBeenCalled();
+  expect(normalize).not.toHaveBeenCalled();
   fireEvent.change(screen.getByLabelText("Recap workspace"), {
     target: { value: String(RECAP_LIMIT + 1) },
   });

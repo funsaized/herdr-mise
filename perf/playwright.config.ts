@@ -1,4 +1,5 @@
 import { defineConfig } from "@playwright/test";
+import { visualOrigin, visualPort } from "../e2e/visual-origin";
 const endurance = process.env.HERDR_MISE_ENDURANCE === "1",
   durationMinutes = Number(
     process.env.HERDR_MISE_ENDURANCE_DURATION_MINUTES ?? "480",
@@ -10,18 +11,17 @@ export default defineConfig({
   workers: endurance ? 1 : undefined,
   retries: 0,
   use: {
-    baseURL: "http://127.0.0.1:4173",
-    headless: !endurance,
-    trace: "retain-on-failure",
+    baseURL: visualOrigin,
+    trace: endurance ? "off" : "retain-on-failure",
     screenshot: "only-on-failure",
     launchOptions: { args: ["--use-angle=metal"] },
   },
   webServer: endurance
     ? undefined
     : {
-        command: "npm --prefix client run preview -- --host 127.0.0.1",
+        command: `npm run build && npm --prefix client run preview -- --host 127.0.0.1 --strictPort --port ${visualPort}`,
         cwd: "..",
-        url: "http://127.0.0.1:4173",
+        url: visualOrigin,
         reuseExistingServer: false,
         timeout: 30_000,
       },

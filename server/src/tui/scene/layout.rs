@@ -43,8 +43,9 @@ pub enum LayoutDecision {
     Fallback,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct KitchenComposition {
+    pub layout: SceneLayout,
     pub scene_height: u16,
     pub table_height: u16,
 }
@@ -61,15 +62,16 @@ pub fn compute_kitchen_composition(
         .min(cell_height.saturating_sub(MIN_KITCHEN_PIXEL_HEIGHT / 2));
     while table_height >= minimum_table_height {
         let scene_height = cell_height.saturating_sub(table_height);
-        if matches!(
-            compute_layout(width, scene_height.saturating_mul(2), agent_count),
-            LayoutDecision::Scene(layout)
-                if layout.stations.iter().all(|station| station.height >= 8)
-        ) {
-            return Some(KitchenComposition {
-                scene_height,
-                table_height,
-            });
+        if let LayoutDecision::Scene(layout) =
+            compute_layout(width, scene_height.saturating_mul(2), agent_count)
+        {
+            if layout.stations.iter().all(|station| station.height >= 8) {
+                return Some(KitchenComposition {
+                    layout,
+                    scene_height,
+                    table_height,
+                });
+            }
         }
         table_height -= 1;
     }

@@ -2,11 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentStateEvent } from "../../protocol/generated/agent-state-event";
 import { AgentStore } from "./state/store";
 import { AgentWebSocketClient } from "./state/ws-client";
-import {
-  createHintPersistence,
-  createReducedMotionPreference,
-  createRuntimeStore,
-} from "./runtime";
+import { createReducedMotionPreference, createRuntimeStore } from "./runtime";
 import {
   buildVisualFeed,
   initializeVisualMode,
@@ -17,7 +13,7 @@ import {
   visualPresets,
 } from "./visual-harness";
 import attentionTiming from "./attention-story.json";
-import { stationIdentityLabels } from "./scene/kitchen-scene";
+import { stationStatus } from "./scene/geometry";
 
 afterEach(() => vi.useRealTimers());
 
@@ -89,7 +85,7 @@ describe("visual harness configuration", () => {
   it("uses deterministic defaults for absent and unsupported values", () => {
     const fallback = { preset: "mixed", agents: 6, theme: "light" };
     expect(parseVisualConfig("")).toEqual(fallback);
-    for (const agents of ["nope", "1.5", "Infinity", "51"]) {
+    for (const agents of ["", " ", "nope", "-1", "1.5", "Infinity", "51"]) {
       expect(parseVisualConfig(`?preset=nope&agents=${agents}`)).toEqual(
         fallback,
       );
@@ -444,12 +440,8 @@ describe("visual WebSocket boundary", () => {
     });
     store.apply(hero("working"));
     const agent = store.snapshot().agents.get("hero")!;
-    expect(stationIdentityLabels(agent, "working", now).status).toContain(
-      "WORK RESUMED",
-    );
-    expect(
-      stationIdentityLabels(agent, "working", now + 2_001).status,
-    ).toContain("FIRE");
+    expect(stationStatus(agent, now)).toContain("WORK RESUMED");
+    expect(stationStatus(agent, now + 2_001)).toContain("FIRE");
   });
 
   it("does not show the resumed cue across an observation gap", () => {
@@ -493,7 +485,7 @@ describe("visual WebSocket boundary", () => {
       "gap",
       "working",
     ]);
-    expect(stationIdentityLabels(agent, "working", now).status).toBe("FIRE");
+    expect(stationStatus(agent, now)).toBe("FIRE");
   });
 
   it("does not show the answer cue for initial working or idle returning to working", () => {
@@ -517,13 +509,9 @@ describe("visual WebSocket boundary", () => {
       sourceStatus: "unavailableSocket",
       agents: [record("working")],
     });
-    expect(
-      stationIdentityLabels(
-        store.snapshot().agents.get("hero")!,
-        "working",
-        now,
-      ).status,
-    ).toContain("FIRE");
+    expect(stationStatus(store.snapshot().agents.get("hero")!, now)).toContain(
+      "FIRE",
+    );
     store.apply({
       version: 1,
       type: "delta",
@@ -538,13 +526,9 @@ describe("visual WebSocket boundary", () => {
       operation: "upsert",
       agent: record("working"),
     });
-    expect(
-      stationIdentityLabels(
-        store.snapshot().agents.get("hero")!,
-        "working",
-        now,
-      ).status,
-    ).toContain("FIRE");
+    expect(stationStatus(store.snapshot().agents.get("hero")!, now)).toContain(
+      "FIRE",
+    );
   });
 
   it("delivers the deterministic feed through AgentWebSocketClient", async () => {
@@ -707,28 +691,14 @@ describe("visual WebSocket boundary", () => {
     vi.advanceTimersByTime(599_999);
     expect(visual.snapshot().agents.size).toBe(1);
     vi.advanceTimersByTime(1);
-    expect(visual.coarse()).toMatchObject({
-      sourceCount: 1,
-      visibleCount: 0,
-      clearedCount: 1,
+    expect(visual.snapshot()).toMatchObject({
+      count: 1,
+      visibleAgents: { size: 0 },
+      hiddenDone: 1,
       mode: "demo",
     });
     visual.destroy();
     expect(vi.getTimerCount()).toBe(0);
-  });
-
-  it("makes visual bell hints deterministic without touching production storage", () => {
-    const storage = { getItem: vi.fn(() => "dismissed"), setItem: vi.fn() };
-    const visual = createHintPersistence("visual", storage);
-    expect(visual.isVisible()).toBe(true);
-    visual.dismiss();
-    expect(storage.getItem).not.toHaveBeenCalled();
-    expect(storage.setItem).not.toHaveBeenCalled();
-    const production = createHintPersistence("production", storage);
-    expect(production.isVisible()).toBe(false);
-    production.dismiss();
-    expect(storage.getItem).toHaveBeenCalledOnce();
-    expect(storage.setItem).toHaveBeenCalledWith("mise-bell-hint", "dismissed");
   });
 
   it("installs the mock only in visual startup mode", () => {

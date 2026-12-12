@@ -8,6 +8,8 @@ import type {
 import snapshot from "../../../protocol/fixtures/snapshot.v1.json";
 import unsupported from "../../../protocol/fixtures/snapshot-demo-unsupported.v1.json";
 import provenance from "../../../protocol/fixtures/snapshot-provenance.v1.json";
+import { blockedPlacements } from "../scene/geometry";
+import { computeLayout } from "../scene/layout";
 import { AgentStore, defaultSettings } from "../state/store";
 import { AgentWebSocketClient, type SocketLike } from "../state/ws-client";
 import {
@@ -46,12 +48,9 @@ describe("chrome interactions", () => {
       <DetailCard
         agent={{
           ...record,
-          targetState: "working",
-          renderedState: "working",
-          transitionStartedAt: 0,
-          clearAt: null,
+          latestPeriodAt: Date.parse(record.stateEnteredAt),
+          clearing: null,
           answerReceivedUntil: null,
-          revision: 1,
           history: [{ state: "working", startedAt: Date.now() }],
         }}
         onClose={() => {}}
@@ -63,11 +62,7 @@ describe("chrome interactions", () => {
   });
   it("renders exact mode truth treatments", () => {
     const { rerender } = render(
-      <ModeTreatment
-        mode="empty"
-        sourceStatus="connected"
-        lastUpdateSeconds={0}
-      />,
+      <ModeTreatment mode="empty" sourceStatus="connected" />,
     );
     expect(
       screen.getByText("Waiting for agents — start one in herdr"),
@@ -76,9 +71,11 @@ describe("chrome interactions", () => {
       <ModeTreatment
         mode="empty"
         sourceStatus="connected"
-        lastUpdateSeconds={0}
-        scopeEmptyLabel="Kitchen One"
-        scopeUnavailableLabel="Removed Kitchen"
+        inactiveScope={{
+          id: "gone",
+          label: "Removed Kitchen",
+          unavailable: true,
+        }}
       />,
     );
     expect(
@@ -86,33 +83,30 @@ describe("chrome interactions", () => {
     ).toBeTruthy();
     expect(screen.queryByText("No agents in Kitchen One")).toBeNull();
     expect(screen.queryByText("Removed Kitchen is unavailable")).toBeNull();
-    rerender(
-      <ModeTreatment
-        mode="demo"
-        sourceStatus="unavailableSocket"
-        lastUpdateSeconds={0}
-      />,
-    );
+    rerender(<ModeTreatment mode="demo" sourceStatus="unavailableSocket" />);
     expect(screen.getByText("DEMO SERVICE")).toBeTruthy();
     rerender(
       <ModeTreatment
         mode="demo"
         sourceStatus="unavailableSocket"
-        lastUpdateSeconds={0}
         intentionalPreview
       />,
     );
     expect(screen.getByRole("status").textContent).toContain(
-      "Intentional preview — deterministic mock feed. Nothing here is real.",
+      "Nothing here is real.",
     );
     expect(screen.getByRole("status").textContent).not.toContain(
       "socket unavailable",
     );
+    rerender(<ModeTreatment mode="disconnected" sourceStatus="connected" />);
+    const cold = screen.getByRole("alert").textContent;
+    expect(cold).toContain("Waiting for the first update");
+    expect(cold).not.toMatch(/last update|lost connection/i);
     rerender(
       <ModeTreatment
         mode="disconnected"
         sourceStatus="connected"
-        lastUpdateSeconds={14}
+        lastUpdateAt={Date.now() - 14_000}
       />,
     );
     expect(screen.getByRole("alert").textContent).toContain(
@@ -126,7 +120,7 @@ describe("chrome interactions", () => {
         mode="disconnected"
         sourceStatus="connected"
         disconnectReason="incompatibleFeed"
-        lastUpdateSeconds={14}
+        lastUpdateAt={Date.now() - 14_000}
       />,
     );
     expect(screen.getByRole("alert").textContent).toContain(
@@ -145,7 +139,6 @@ describe("chrome interactions", () => {
         mode="demo"
         sourceStatus="unavailableSocket"
         sourceDiagnostic={null}
-        lastUpdateSeconds={0}
       />,
     );
     expect(screen.getByRole("status").textContent).toContain(
@@ -161,7 +154,6 @@ describe("chrome interactions", () => {
           nextAction:
             "upgrade or downgrade Herdr to a tested release, then retry",
         }}
-        lastUpdateSeconds={0}
       />,
     );
     const unsupported = screen.getByRole("status").textContent ?? "";
@@ -173,7 +165,6 @@ describe("chrome interactions", () => {
         mode="demo"
         sourceStatus="incompatibleResponse"
         sourceDiagnostic={null}
-        lastUpdateSeconds={0}
       />,
     );
     expect(screen.getByRole("status").textContent).toContain(
@@ -189,7 +180,6 @@ describe("chrome interactions", () => {
           supportedProtocols: [17, 19, 20, 21, 22],
           nextAction: "ensure terminal identities are unique, then retry",
         }}
-        lastUpdateSeconds={0}
       />,
     );
     expect(screen.getByRole("status").textContent).toContain(
@@ -198,13 +188,14 @@ describe("chrome interactions", () => {
     rerender(
       <ModeTreatment
         mode="disconnected"
+        disconnectReason="sourceUnavailable"
         sourceStatus="incompatibleResponse"
         sourceDiagnostic={{
           observedProtocol: 20,
           supportedProtocols: [17, 19, 20, 21, 22],
           nextAction: "ensure terminal identities are unique, then retry",
         }}
-        lastUpdateSeconds={1}
+        lastUpdateAt={Date.now() - 1_000}
       />,
     );
     expect(screen.getByRole("alert").textContent).toContain(
@@ -234,15 +225,29 @@ describe("chrome interactions", () => {
         "Also applies to dishes already plated, preserving elapsed time",
       ),
     ).toBeTruthy();
-    fireEvent.change(screen.getByRole("combobox", { name: "Done timeout" }), {
-      target: { value: "1200000" },
-    });
-    expect(change).toHaveBeenCalledWith({ doneTimeoutMs: 1_200_000 });
+    for (const [label, key, times] of [
+      ["Done timeout", "doneTimeoutMs", [300_000, 600_000, 1_200_000]],
+      ["Faster bell after", "escalationFastMs", [30_000, 60_000, 120_000]],
+      [
+        "Screen-edge glow after",
+        "escalationVignetteMs",
+        [180_000, 300_000, 600_000],
+      ],
+    ] as const) {
+      const select = screen.getByRole<HTMLSelectElement>("combobox", {
+        name: label,
+      });
+      expect(Array.from(select.options, (o) => Number(o.value))).toEqual(times);
+      for (const ms of times) {
+        fireEvent.change(select, { target: { value: String(ms) } });
+        expect(change).toHaveBeenLastCalledWith({ [key]: ms });
+      }
+    }
     fireEvent.click(screen.getByRole("button", { name: "Close settings" }));
     expect(close).toHaveBeenCalledOnce();
   });
 });
-it("guides the first live connection and preserves hint dismissal", () => {
+it("guides the first connection and keeps panels exclusive", () => {
   const store = new AgentStore();
   store.apply({
     version: 1,
@@ -252,11 +257,9 @@ it("guides the first live connection and preserves hint dismissal", () => {
     agents: [record],
   });
   store.select("a");
-  const dismiss = vi.fn(),
-    props = {
+  const props = {
       store,
-      coarse: store.coarse(),
-      hoveredId: "a",
+      tooltipAgentId: "a",
       focusedId: null,
       hits: [
         {
@@ -265,44 +268,27 @@ it("guides the first live connection and preserves hint dismissal", () => {
           rect: { x: 10, y: 100, width: 80, height: 50 },
         },
       ],
-      settingsOpen: false,
-      statsOpen: false,
-      lastUpdateSeconds: 0,
-      metrics: { drawCalls: 0, socketBytesPerSecond: 0 },
-      onCloseSettings: () => {},
-      onOpenSettings: () => {},
-      hintVisible: true,
-      onDismissHint: dismiss,
+      panel: null,
+      onClosePanel: () => {},
+      onOpenPanel: () => {},
+
       view: "kitchen" as const,
       onToggleFreezer: () => {},
       onNextBlocked: () => {},
-      onRevealCleared: () => {},
     },
     { rerender } = render(<Chrome {...props} />);
   expect(screen.queryByRole("tooltip")).toBeNull();
   expect(screen.getByLabelText("refactor-auth details")).toBeTruthy();
-  expect(store.coarse().selectedId).toBe("a");
-  expect(screen.getByRole("note").textContent).toContain(
-    "Blocked cooks ring the service bell",
-  );
-  fireEvent.click(screen.getByText("Got it"));
-  expect(dismiss).toHaveBeenCalledOnce();
+  expect(store.snapshot().selectedId).toBe("a");
   fireEvent.click(screen.getByRole("button", { name: "Close panel" }));
-  expect(store.coarse().selectedId).toBeNull();
-  rerender(<Chrome {...props} coarse={store.coarse()} hintVisible={false} />);
+  expect(store.snapshot().selectedId).toBeNull();
+  rerender(<Chrome {...props} />);
   expect(screen.queryByRole("note")).toBeNull();
   expect(screen.getByRole("tooltip").textContent).toContain(
     "Working — on the fire",
   );
   store.select("a");
-  rerender(
-    <Chrome
-      {...props}
-      coarse={store.coarse()}
-      settingsOpen
-      hintVisible={false}
-    />,
-  );
+  rerender(<Chrome {...props} panel="settings" />);
   expect(screen.getByLabelText("Settings")).toBeTruthy();
   expect(screen.queryByLabelText("refactor-auth details")).toBeNull();
   expect(screen.queryByRole("tooltip")).toBeNull();
@@ -315,9 +301,7 @@ it("guides the first live connection and preserves hint dismissal", () => {
     sourceStatus: "unavailableSocket",
     agents: [],
   });
-  // While Herdr is unavailable the placard carries the connection steps, so
-  // the undismissed first-run hint stays hidden until the source recovers.
-  rerender(<Chrome {...props} coarse={store.coarse()} hintVisible />);
+  rerender(<ModeTreatment {...store.snapshot()} />);
   expect(screen.queryByRole("note")).toBeNull();
   expect(screen.getByRole("status").textContent).toContain("HERDR_SOCKET_PATH");
   expect(screen.getByRole("status").textContent).toContain(
@@ -339,22 +323,15 @@ describe("chrome interactions", () => {
     render(
       <Chrome
         store={store}
-        coarse={store.coarse()}
-        hoveredId={null}
+        tooltipAgentId={null}
         focusedId={null}
         hits={[]}
-        settingsOpen={false}
-        statsOpen={false}
-        lastUpdateSeconds={0}
-        metrics={{ drawCalls: 0, socketBytesPerSecond: 0 }}
-        onCloseSettings={() => {}}
-        onOpenSettings={() => {}}
-        hintVisible={false}
-        onDismissHint={() => {}}
+        panel={null}
+        onClosePanel={() => {}}
+        onOpenPanel={() => {}}
         view="freezer"
         onToggleFreezer={toggle}
         onNextBlocked={() => {}}
-        onRevealCleared={() => {}}
       />,
     );
     const button = screen.getByRole("button", { name: "Freezer" });
@@ -363,7 +340,7 @@ describe("chrome interactions", () => {
       screen.getByRole<HTMLButtonElement>("button", {
         name: "Next blocked: refactor-auth",
       }).disabled,
-    ).toBe(true);
+    ).toBe(false);
     fireEvent.click(button);
     expect(toggle).toHaveBeenCalledOnce();
   });
@@ -400,22 +377,15 @@ describe("chrome interactions", () => {
     render(
       <Chrome
         store={store}
-        coarse={store.coarse()}
-        hoveredId={null}
+        tooltipAgentId={null}
         focusedId={null}
         hits={[]}
-        settingsOpen={false}
-        statsOpen={false}
-        lastUpdateSeconds={0}
-        metrics={{ drawCalls: 0, socketBytesPerSecond: 0 }}
-        onCloseSettings={() => {}}
-        onOpenSettings={() => {}}
-        hintVisible={false}
-        onDismissHint={() => {}}
+        panel={null}
+        onClosePanel={() => {}}
+        onOpenPanel={() => {}}
         view="kitchen"
         onToggleFreezer={() => {}}
         onNextBlocked={next}
-        onRevealCleared={() => {}}
       />,
     );
     const summary = screen.getByRole("region", {
@@ -437,12 +407,10 @@ describe("chrome interactions", () => {
     expect(readingOrder.indexOf("blocked")).toBeLessThan(
       readingOrder.indexOf("working"),
     );
-    expect(readingOrder.indexOf("oldest blocked")).toBeLessThan(
-      readingOrder.indexOf("next blocked"),
-    );
     const button = screen.getByRole("button", {
       name: "Next blocked: Oldest cook",
     });
+    expect(button.getAttribute("aria-describedby")).toBe("blocked-summary");
     expect(button.closest("[aria-live]")).toBeNull();
     fireEvent.click(button);
     expect(next).toHaveBeenCalledOnce();
@@ -452,23 +420,18 @@ it("orders attention first and hides uninformative chrome without losing accessi
   const store = new AgentStore(),
     props = {
       store,
-      coarse: store.coarse(),
-      hoveredId: null,
+      tooltipAgentId: null,
       focusedId: null,
       hits: [],
-      settingsOpen: false,
-      statsOpen: false,
-      lastUpdateSeconds: 0,
-      metrics: { drawCalls: 0, socketBytesPerSecond: 0 },
-      onCloseSettings: () => {},
-      onOpenSettings: () => {},
-      hintVisible: false,
-      onDismissHint: () => {},
+      panel: null,
+      onClosePanel: () => {},
+      onOpenPanel: () => {},
+
       view: "kitchen" as const,
       onToggleFreezer: () => {},
       onNextBlocked: () => {},
-      onRevealCleared: () => {},
     };
+  const { rerender } = render(<Chrome {...props} />);
   store.apply({
     version: 1,
     type: "snapshot",
@@ -479,16 +442,23 @@ it("orders attention first and hides uninformative chrome without losing accessi
         ...record,
         id: "blocked",
         name: "Blocked cook",
+        paneId: "pane-28",
         state: "blocked",
         stateEnteredAt: new Date(Date.now() - 30_000).toISOString(),
       },
       { ...record, id: "working", name: "Working cook" },
     ],
   });
-  const { rerender } = render(<Chrome {...props} coarse={store.coarse()} />),
-    strip = screen.getByRole("region", {
-      name: "Observed service summary",
-    });
+  rerender(<Chrome {...props} />);
+  const strip = screen.getByRole("region", {
+    name: "Observed service summary",
+  });
+  expect(strip.textContent).toContain("pane-28");
+  expect(
+    screen
+      .getByRole("button", { name: /Next blocked: Blocked cook.*pane-28/ })
+      .getAttribute("aria-keyshortcuts"),
+  ).toBe("B");
   // Blocked attention is first in the DOM, not merely first by CSS order.
   expect(strip.firstElementChild?.textContent?.toLowerCase()).toContain(
     "blocked",
@@ -510,50 +480,35 @@ it("orders attention first and hides uninformative chrome without losing accessi
     sourceStatus: "connected",
     agents: [{ ...record, id: "working", name: "Working cook" }],
   });
-  rerender(<Chrome {...props} coarse={store.coarse()} />);
+  rerender(<Chrome {...props} />);
   expect(screen.getByText("All quiet")).toBeTruthy();
+  store.setDisconnected();
+  rerender(<Chrome {...props} />);
+  expect(strip.textContent).not.toContain("All quiet");
   expect(screen.queryByRole("button", { name: /^Next blocked:/ })).toBeNull();
   store.destroy();
 });
 describe("chrome interactions", () => {
-  it("reveals locally cleared plated cooks with a native live-only control", () => {
-    const reveal = vi.fn(),
-      { rerender } = render(
-        <ModeTreatment
-          mode="live"
-          sourceStatus="connected"
-          lastUpdateSeconds={0}
-          clearedCount={1}
-          onRevealCleared={reveal}
-        />,
-      );
-    fireEvent.click(
-      screen.getByRole("button", { name: "1 plated cook cleared — reveal" }),
-    );
-    expect(reveal).toHaveBeenCalledOnce();
-    rerender(
-      <ModeTreatment
-        mode="demo"
-        sourceStatus="connected"
-        lastUpdateSeconds={0}
-        clearedCount={2}
-        onRevealCleared={reveal}
-      />,
-    );
-    expect(screen.queryByText(/plated cooks cleared/)).toBeNull();
-    expect(screen.getByText("DEMO SERVICE")).toBeTruthy();
-    rerender(
-      <ModeTreatment
-        mode="live"
-        sourceStatus="connected"
-        lastUpdateSeconds={0}
-        scopeEmptyLabel="Kitchen One"
-        clearedCount={2}
-        onRevealCleared={reveal}
-      />,
-    );
-    expect(screen.getByText("No agents in Kitchen One")).toBeTruthy();
-    expect(screen.queryByText(/plated cooks cleared/)).toBeNull();
+  it("keeps an unknown final state and unavailable tickets through replay", () => {
+    const store = new AgentStore();
+    store.apply(provenance as AgentStateEvent);
+    const ended = { ...provenance.agents[0]!, state: "ended" as const };
+    for (let i = 0; i < 2; i++)
+      store.apply({
+        version: 1,
+        type: "delta",
+        mode: "live",
+        operation: "upsert",
+        agent: ended,
+      });
+    const { board } = store.snapshot();
+    expect(board).toHaveLength(1);
+    render(<SessionSummary entry={board[0]!} onClose={vi.fn()} />);
+    expect(screen.queryByText(/Idle/)).toBeNull();
+    expect(screen.getByText("Unknown state")).toBeTruthy();
+    expect(board[0]!.session.ticketsAvailable).toBe(false);
+    expect(screen.queryByText("Tickets served")).toBeNull();
+    store.destroy();
   });
   it("closes a selected demo session summary on live recovery", () => {
     const store = new AgentStore();
@@ -571,33 +526,27 @@ describe("chrome interactions", () => {
       operation: "upsert",
       agent: { ...record, state: "ended" },
     });
-    store.select(record.id);
+    store.select(store.snapshot().board[0]!.id);
     const props = {
         store,
-        coarse: store.coarse(),
-        hoveredId: null,
+        tooltipAgentId: null,
         focusedId: null,
         hits: [],
-        settingsOpen: false,
-        statsOpen: false,
-        lastUpdateSeconds: 0,
-        metrics: { drawCalls: 0, socketBytesPerSecond: 0 },
-        onCloseSettings: () => {},
-        onOpenSettings: () => {},
-        hintVisible: false,
-        onDismissHint: () => {},
+        panel: null,
+        onClosePanel: () => {},
+        onOpenPanel: () => {},
+
         view: "kitchen" as const,
         onToggleFreezer: () => {},
         onNextBlocked: () => {},
-        onRevealCleared: () => {},
       },
       { rerender } = render(<Chrome {...props} />);
     expect(screen.getByLabelText("refactor-auth session summary")).toBeTruthy();
 
     store.apply(snapshot as AgentStateEvent);
-    rerender(<Chrome {...props} coarse={store.coarse()} />);
+    rerender(<Chrome {...props} />);
     expect(screen.queryByLabelText("refactor-auth session summary")).toBeNull();
-    expect(store.coarse().selectedId).toBeNull();
+    expect(store.snapshot().selectedId).toBeNull();
     store.destroy();
   });
   it("offers duplicate workspace scopes and reveals blocked elsewhere with restored focus", () => {
@@ -613,42 +562,45 @@ describe("chrome interactions", () => {
       ],
       workspaces: [
         { id: "workspace-one", label: "/srv/same" },
+        { id: "other-workspace-one", label: "/other/same" },
+        { id: "third", label: "/srv/All" },
         { id: "workspace-two", label: String.raw`C:\srv\same` },
       ],
     });
     store.selectWorkspace("workspace-one");
     const props = {
         store,
-        coarse: store.coarse(),
-        hoveredId: null,
+        tooltipAgentId: null,
         focusedId: null,
         hits: [],
-        settingsOpen: false,
-        statsOpen: false,
-        lastUpdateSeconds: 0,
-        metrics: { drawCalls: 0, socketBytesPerSecond: 0 },
-        onCloseSettings: () => {},
-        onOpenSettings: () => {},
-        hintVisible: false,
-        onDismissHint: () => {},
+        panel: null,
+        onClosePanel: () => {},
+        onOpenPanel: () => {},
+
         view: "kitchen" as const,
         onToggleFreezer: () => {},
         onNextBlocked: () => {},
-        onRevealCleared: () => {},
       },
       { rerender } = render(<Chrome {...props} />),
       select = screen.getByRole("combobox", { name: "Workspace" });
     expect(
       screen.getAllByRole("option").map((option) => option.textContent),
-    ).toEqual(["All", "same (aceone)", "same (acetwo)"]);
+    ).toEqual([
+      "All",
+      "same (workspace-one)",
+      "same (other-workspace-one)",
+      "All (third)",
+      "same (workspace-two)",
+    ]);
     const showAll = screen.getByRole("button", {
       name: "1 blocked elsewhere — Show all",
     });
+    expect(screen.queryByText(/All quiet/)).toBeNull();
     fireEvent.keyDown(select, { key: "Tab" });
     expect(document.activeElement).toBe(showAll);
     fireEvent.click(showAll);
-    rerender(<Chrome {...props} coarse={store.coarse()} />);
-    expect(store.coarse().selectedWorkspaceId).toBeNull();
+    rerender(<Chrome {...props} />);
+    expect(store.snapshot().scope).toBeNull();
     expect(document.activeElement).toBe(select);
   });
   it.each([
@@ -662,12 +614,11 @@ describe("chrome interactions", () => {
       render(
         <SessionSummary
           entry={{
-            id: "a",
+            id: 1,
             sourceId: "a",
             name: "agent",
             accentIndex: 0,
-            runtimeMs: 1_000,
-            tickets: 0,
+            session: { runtimeMs: 1_000, tickets: 0 },
             endedAt: Date.now(),
             finalState,
           }}
@@ -676,10 +627,9 @@ describe("chrome interactions", () => {
       );
       expect(screen.getByText(label)).toBeTruthy();
       expect(screen.getByText("Mise time")).toBeTruthy();
-      expect(screen.getByText("Tickets served")).toBeTruthy();
+      expect(screen.queryByText("Tickets served")).toBeNull();
       expect(screen.getByText("Ended at")).toBeTruthy();
       expect(screen.getByText("Final state")).toBeTruthy();
-      expect(screen.getByText("Unavailable")).toBeTruthy();
       expect(screen.queryByLabelText("Observed in Mise")).toBeNull();
       expect(screen.queryByText(/View transcript in herdr/i)).toBeNull();
       expect(document.querySelector('a[href^="herdr://session/"]')).toBeNull();
@@ -688,43 +638,40 @@ describe("chrome interactions", () => {
       cleanup();
     },
   );
-  it("uses current blocked placement in tooltips and details", () => {
+  it("shows the same wait in the tooltip and details when the tab opened later", () => {
     const agent = {
         ...record,
+        paneId: "pane-28",
+        stateEnteredAt: new Date(Date.now() - 181_000).toISOString(),
         state: "blocked" as const,
-        targetState: "blocked" as const,
-        renderedState: "blocked" as const,
-        transitionStartedAt: 0,
-        clearAt: null,
+        latestPeriodAt: Date.parse(record.stateEnteredAt),
+        clearing: null,
         answerReceivedUntil: null,
-        revision: 1,
         history: [{ state: "blocked" as const, startedAt: Date.now() }],
       },
+      ids = Array.from({ length: 12 }, (_, i) => (i === 5 ? "a" : String(i))),
       hit = {
         kind: "station" as const,
         id: "a",
         rect: { x: 10, y: 10, width: 80, height: 50 },
-        blockedPlacement: {
-          kind: "station" as const,
-          queueOrdinal: 6,
-          queueTotal: 12,
-        },
+        blockedPlacement: blockedPlacements(
+          computeLayout(1280, 720, ids),
+          ids,
+        ).get("a"),
       };
     const { unmount } = render(<Tooltip agent={agent} hit={hit} />);
-    expect(screen.getByRole("tooltip").textContent).toContain(
-      "Blocked — waiting at station · queue 6 of 12",
-    );
-    expect(screen.getByRole("tooltip").textContent).toContain("observed");
-    expect(screen.getByRole("tooltip").textContent).toContain("Mise time");
-    expect(screen.getByRole("tooltip").textContent).toContain(
-      "Upstream age unavailable",
-    );
-    expect(screen.getByRole("tooltip").id).toBe("station-tooltip-a");
-    expect(screen.getByRole("tooltip").getAttribute("data-placement")).toBe(
-      "below",
-    );
+    const tooltip = screen.getByRole("tooltip");
+    expect(tooltip.id).toBe("station-tooltip-a");
+    expect(tooltip.textContent).toContain("pane-28");
+    expect(tooltip.textContent).toContain("Blocked — waiting at station");
+    expect(tooltip.textContent).toMatch(/3m \ds observed/);
     unmount();
     render(<DetailCard agent={agent} hit={hit} onClose={() => {}} />);
+    expect(screen.getByText("Mise time")).toBeTruthy();
+    expect(
+      screen.getByText("Observed wait").nextElementSibling?.textContent,
+    ).toMatch(/^3m \ds$/);
+    expect(screen.queryByText("Upstream session age")).toBeNull();
     expect(
       screen.getByText("BLOCKED — WAITING AT STATION · QUEUE 6 OF 12"),
     ).toBeTruthy();
@@ -739,12 +686,9 @@ describe("chrome interactions", () => {
           workspace: "/work/\u001bapp",
           agentKind: "co\u0085dex",
           stateEnteredAt: new Date(now - 10_000).toISOString(),
-          targetState: "working",
-          renderedState: "working",
-          transitionStartedAt: 0,
-          clearAt: null,
+          latestPeriodAt: now - 10_000,
+          clearing: null,
           answerReceivedUntil: null,
-          revision: 1,
           history: [
             { state: "idle", startedAt: now - 60_000 },
             { state: "working", startedAt: now - 10_000 },
@@ -762,41 +706,46 @@ describe("chrome interactions", () => {
     expect(
       screen.getByRole("list", { name: "Mise observation history" }),
     ).toBeTruthy();
-    expect(
-      screen.getByRole("listitem", { name: /Idle — prepping period 1,/ }),
-    ).toBeTruthy();
-    expect(
-      screen.getByRole("listitem", {
-        name: /Working — on the fire period 2,.*to now/,
-      }),
-    ).toBeTruthy();
+    const changes = screen.getAllByRole("listitem");
+    expect(changes).toHaveLength(2);
+    expect(changes[0]?.textContent).toContain("Working — on the fire");
+    expect(changes[1]?.textContent).toContain("Idle — prepping");
+    expect(changes[0]?.querySelector("time")?.dateTime).toBe(
+      new Date(now - 10_000).toISOString(),
+    );
     expect(screen.queryByText(/Open in herdr/i)).toBeNull();
     expect(screen.queryByText(/herdr attach/i)).toBeNull();
     expect(document.querySelector('a[href^="herdr://agent/"]')).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Close panel" }));
     expect(close).toHaveBeenCalledOnce();
   });
-  it("marks absent live workspace and ticket facts unavailable", () => {
-    render(
-      <DetailCard
-        agent={{
-          ...record,
-          model: "",
-          workspace: "",
-          session: { ...record.session, tickets: 0 },
-          targetState: "working",
-          renderedState: "working",
-          transitionStartedAt: 0,
-          clearAt: null,
-          answerReceivedUntil: null,
-          revision: 1,
-          history: [{ state: "working", startedAt: Date.now() }],
-        }}
-        onClose={() => {}}
-      />,
-    );
-    expect(screen.getAllByText("Unavailable").length).toBeGreaterThanOrEqual(4);
-  });
+  it.each([false, true])(
+    "shows zero tickets only when measured (available %s)",
+    (ticketsAvailable) => {
+      render(
+        <DetailCard
+          agent={{
+            ...record,
+            model: "",
+            workspace: "",
+            session: { ...record.session, tickets: 0, ticketsAvailable },
+            latestPeriodAt: Date.parse(record.stateEnteredAt),
+            clearing: null,
+            answerReceivedUntil: null,
+            history: [{ state: "working", startedAt: Date.now() }],
+          }}
+          onClose={() => {}}
+        />,
+      );
+      expect(
+        screen.getByText("Workspace").nextElementSibling?.textContent,
+      ).toBe("Unavailable");
+      expect(
+        screen.queryByText("Tickets this session")?.nextElementSibling
+          ?.textContent,
+      ).toBe(ticketsAvailable ? "0" : undefined);
+    },
+  );
 });
 
 it("copies the exact pane locator and announces clipboard failure", async () => {
@@ -809,12 +758,9 @@ it("copies the exact pane locator and announces clipboard failure", async () => 
     ...record,
     paneId: "pane-🥘-exact",
     agentKind: "codex",
-    targetState: "working" as const,
-    renderedState: "working" as const,
-    transitionStartedAt: 0,
-    clearAt: null,
+    latestPeriodAt: Date.parse(record.stateEnteredAt),
+    clearing: null,
     answerReceivedUntil: null,
-    revision: 1,
     history: [{ state: "working" as const, startedAt: Date.now() }],
   };
   const { rerender } = render(<DetailCard agent={agent} onClose={() => {}} />);
@@ -822,7 +768,11 @@ it("copies the exact pane locator and announces clipboard failure", async () => 
     "Copy",
   );
   expect(screen.getByLabelText(/^Pane locator value:/).tabIndex).toBe(0);
-  fireEvent.click(screen.getByRole("button", { name: "Copy locator" }));
+  const copy = screen.getByRole("button", { name: "Copy locator" });
+  fireEvent.click(copy);
+  fireEvent.click(copy);
+  expect(writeText).toHaveBeenCalledOnce();
+  expect(copy.getAttribute("aria-disabled")).toBe("true");
   expect(await screen.findByText("Locator copied")).toBeTruthy();
   expect(writeText).toHaveBeenCalledWith("pane-🥘-exact");
   expect(screen.getByText("Attempt 1:")).toBeTruthy();
@@ -858,13 +808,12 @@ it("shows contextual first live connection steps without misdiagnosing preview o
   socket.open();
   socket.message(unsupported);
   const treatment = (extra = {}) => {
-    const coarse = store.coarse();
+    const state = store.snapshot();
     return (
       <ModeTreatment
-        mode={coarse.mode}
-        sourceStatus={coarse.sourceStatus}
-        sourceDiagnostic={coarse.sourceDiagnostic}
-        lastUpdateSeconds={0}
+        mode={state.mode}
+        sourceStatus={state.sourceStatus}
+        sourceDiagnostic={state.sourceDiagnostic}
         {...extra}
       />
     );
@@ -911,7 +860,7 @@ it("shows contextual first live connection steps without misdiagnosing preview o
   }
   rerender(treatment({ intentionalPreview: true }));
   expect(screen.getByRole("status").textContent).toContain(
-    "Intentional preview",
+    "Nothing here is real.",
   );
   expect(screen.getByRole("status").textContent).not.toContain(
     "herdr-mise --diagnostic",
@@ -953,14 +902,13 @@ describe("chrome interactions", () => {
       />,
     );
     expect(screen.getByText("UNKNOWN — AT PREP")).toBeTruthy();
-    expect(
-      screen.getByRole("listitem", { name: /Unknown state period 1,/ })
-        .textContent,
-    ).toBe("UNKNOWN");
-    expect(screen.queryByRole("listitem", { name: /Idle/ })).toBeNull();
+    expect(screen.getByRole("listitem").textContent).toContain("Unknown state");
+    expect(screen.queryByText(/Idle/)).toBeNull();
     expect(screen.getByText("Mise time")).toBeTruthy();
-    expect(screen.getByText("Upstream session age")).toBeTruthy();
-    expect(screen.getAllByText("Unavailable")).toHaveLength(4);
+    expect(screen.queryByText("Tickets this session")).toBeNull();
+    expect(screen.getByText("Pane").nextElementSibling?.textContent).toBe(
+      "Unavailable",
+    );
     client.stop();
     store.destroy();
   });
@@ -1009,15 +957,11 @@ describe("chrome interactions", () => {
     });
     const agent = store.snapshot().agents.get("fictional-unknown")!;
     view.rerender(<DetailCard agent={agent} onClose={() => {}} />);
-    expect(
-      screen.getByRole("listitem", { name: /Disconnected gap period 2,/ })
-        .textContent,
-    ).toBe("GAP");
-    expect(
-      screen.getByRole("listitem", {
-        name: /Working — on the fire period 3,.*to now/,
-      }),
-    ).toBeTruthy();
+    const changes = screen.getAllByRole("listitem");
+    expect(changes).toHaveLength(3);
+    expect(changes[0]?.textContent).toContain("Working — on the fire");
+    expect(changes[1]?.textContent).toContain("Disconnected gap");
+    expect(changes[2]?.textContent).toContain("Blocked — waiting");
     expect(agent.answerReceivedUntil).toBeNull();
     client.stop();
     store.destroy();
@@ -1030,13 +974,12 @@ describe("chrome interactions", () => {
     client.start();
     socket.open();
     socket.message(unsupported);
-    const coarse = store.coarse();
+    const state = store.snapshot();
     render(
       <ModeTreatment
-        mode={coarse.mode}
-        sourceStatus={coarse.sourceStatus}
-        sourceDiagnostic={coarse.sourceDiagnostic}
-        lastUpdateSeconds={0}
+        mode={state.mode}
+        sourceStatus={state.sourceStatus}
+        sourceDiagnostic={state.sourceDiagnostic}
       />,
     );
     expect(screen.getByText("DEMO SERVICE")).toBeTruthy();

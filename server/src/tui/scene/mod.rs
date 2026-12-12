@@ -9,16 +9,14 @@ use ratatui::{
     widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap},
     Frame,
 };
-use time::{format_description::well_known::Rfc3339, UtcDateTime};
+use time::UtcDateTime;
 
-use self::layout::{
-    compute_freezer_layout, compute_kitchen_composition, compute_layout, LayoutDecision, PixelRect,
-};
+use self::layout::{compute_freezer_layout, compute_kitchen_composition, PixelRect, SceneLayout};
 use super::{
     canvas::{rgb_to_xterm256, ColorMode, PixelCanvas},
-    freezer_keys,
     state::{AgentTable, BoardEntry, BOARD_CAP},
-    theme, view, HitRegion, SceneView, HELP_LINES, KEY_ALL, KEY_ESC_CLOSE, KEY_FREEZER, KEY_HELP,
+    theme, view, HitRegion, Navigation, SceneView, TerminalCapabilities, HELP_LINES, KEY_ALL,
+    KEY_BLOCKED, KEY_ESC_CLOSE, KEY_ESC_KITCHEN, KEY_FREEZER, KEY_HELP, KEY_INSPECT, KEY_KITCHEN,
     KEY_QUIT, KEY_QUIT_ESC, KEY_SCOPE, KEY_SELECT,
 };
 use crate::protocol::{AgentRecord, AgentState, AppMode, SourceStatus};
@@ -325,7 +323,7 @@ fn draw_icicles_and_puddles(canvas: &mut PixelCanvas, area: Rect, floor: PixelRe
     );
 }
 
-fn render_line(frame: &mut Frame<'_>, area: Rect, x: u16, y: u16, width: u16, line: Line<'static>) {
+fn render_line(frame: &mut Frame<'_>, area: Rect, x: u16, y: u16, width: u16, line: Line<'_>) {
     if x >= area.width || y >= area.height || width == 0 {
         return;
     }
@@ -335,117 +333,86 @@ fn render_line(frame: &mut Frame<'_>, area: Rect, x: u16, y: u16, width: u16, li
     );
 }
 
-fn blocked_elapsed(agent: &AgentRecord, now: UtcDateTime) -> String {
-    let elapsed = UtcDateTime::parse(&agent.state_entered_at, &Rfc3339)
-        .ok()
-        .map(|entered| (now - entered).whole_seconds().max(0))
-        .unwrap_or(0);
-    format!("{:02}:{:02}", elapsed / 60, elapsed % 60)
-}
-
 fn format_runtime(milliseconds: u64) -> String {
     let seconds = milliseconds / 1_000;
-    let minutes = seconds / 60;
-    format!("{:02}:{:02}", minutes, seconds % 60)
+    format!("{:02}:{:02}", seconds / 60, seconds % 60)
 }
 
-fn split_line(text: &str, width: usize) -> (String, String) {
-    if text.chars().count() <= width {
-        return (text.into(), String::new());
+fn split_line(text: &str, width: usize) -> (&str, &str) {
+    let prefix = view::take_width(text, width, false);
+    if prefix.len() == text.len() {
+        return (text, "");
     }
-    let prefix = text.chars().take(width).collect::<String>();
     let split = prefix.rfind(char::is_whitespace).unwrap_or(prefix.len());
-    let first = prefix[..split].to_owned();
-    let consumed_chars = first.chars().count();
-    let rest = text
-        .chars()
-        .skip(consumed_chars)
-        .collect::<String>()
-        .trim_start()
-        .to_owned();
-    (first, rest)
+    (&text[..split], text[split..].trim_start())
+}
+
+/// The 86 board takes up part of the second header row in the kitchen.
+fn draw_lines(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    mut y: u16,
+    widths: &[u16],
+    mut text: &str,
+    style: Style,
+) -> u16 {
+    for (index, &width) in widths.iter().enumerate() {
+        if text.is_empty() {
+            break;
+        }
+        let (line, rest) = if index + 1 == widths.len() {
+            (text, "")
+        } else {
+            split_line(text, width.into())
+        };
+        render_line(
+            frame,
+            area,
+            theme::KITCHEN_GUTTER,
+            y,
+            width,
+            Line::styled(line, style),
+        );
+        text = rest;
+        y += 1;
+    }
+    y
 }
 
 fn board_line(entry: &BoardEntry, width: usize) -> String {
-    if width < 12 {
-        return view::sanitize_external(&entry.name)
-            .chars()
-            .take(width)
-            .collect();
-    }
-    let runtime = if entry.runtime_ms == 0 {
+    let runtime = if entry.session.runtime_ms == 0 {
         "—".into()
     } else {
-        format_runtime(entry.runtime_ms)
+        format_runtime(entry.session.runtime_ms)
     };
     board_columns(
-        &view::sanitize_external(&entry.name)
-            .to_uppercase()
-            .chars()
-            .take(width.saturating_sub(theme::BOARD_FACTS_WIDTH).max(4))
-            .collect::<String>(),
+        &view::sanitize_external(&entry.name).to_uppercase(),
         &runtime,
         width,
     )
 }
 
 fn spirit_label(name: &str) -> String {
-    let chars = view::sanitize_external(name)
-        .to_uppercase()
-        .chars()
-        .collect::<Vec<_>>();
-    if chars.len() <= theme::SPIRIT_LABEL_CHARS {
-        return chars.into_iter().collect();
+    let name = view::sanitize_external(name).to_uppercase();
+    let width = usize::from(theme::SPIRIT_BAY_WIDTH);
+    if view::display_width(&name) <= width {
+        return name;
     }
-    let mut label = chars[..theme::SPIRIT_LABEL_CHARS - 4]
-        .iter()
-        .collect::<String>();
-    label.push('…');
-    label.extend(&chars[chars.len() - 3..]);
-    label
+    format!(
+        "{}…{}",
+        view::take_width(&name, width - 4, false),
+        view::take_width(&name, 3, true)
+    )
 }
 
 fn board_columns(name: &str, mise: &str, width: usize) -> String {
-    let name_width = width.saturating_sub(theme::BOARD_FACTS_WIDTH).max(4);
-    format!(
-        "{name:<name_width$} {mise:>fact_width$}",
-        fact_width = theme::BOARD_FACT_WIDTH,
-    )
-}
-
-fn connection_text(table: &AgentTable, warning: Option<&str>) -> String {
-    let connection = match table.source_status() {
-        SourceStatus::Connected => "connected",
-        SourceStatus::UnavailableSocket => "Herdr socket unavailable",
-        SourceStatus::Timeout => "Herdr timeout",
-        SourceStatus::UnsupportedProtocol => "unsupported Herdr protocol",
-        SourceStatus::IncompatibleResponse => "incompatible Herdr response",
-    };
-    warning.map_or_else(
-        || connection.into(),
-        |warning| format!("{connection} · {}", view::sanitize_external(warning)),
-    )
-}
-
-fn board_count_text(table: &AgentTable) -> String {
-    format!("86 {}/{BOARD_CAP}", table.board().len())
-}
-
-fn footer_connection(table: &AgentTable, warning: Option<&str>, width: u16) -> String {
-    let board = board_count_text(table);
-    let connection_width = usize::from(width).saturating_sub(board.chars().count() + 3);
-    let connection = connection_text(table, warning);
-    let preferred = warning
-        .map(view::sanitize_external)
-        .filter(|warning| {
-            warning.chars().count() <= connection_width
-                && connection.chars().count() > connection_width
-        })
-        .unwrap_or(connection);
-    format!(
-        "{} · {board}",
-        preferred.chars().take(connection_width).collect::<String>()
-    )
+    let facts = theme::BOARD_FACT_WIDTH.max(view::display_width(mise)) + 1;
+    if width <= facts {
+        return view::take_width(name, width, false).into();
+    }
+    let name = view::take_width(name, width - facts, false);
+    let padding = width - view::display_width(name);
+    format!("{name}{mise:>padding$}")
 }
 
 fn draw_help(
@@ -513,145 +480,166 @@ fn draw_help(
     );
 }
 
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn draw_view_scoped_with_hits(
-    frame: &mut Frame<'_>,
-    table: &AgentTable,
-    warning: Option<&str>,
-    now: UtcDateTime,
-    tick: u64,
-    color_mode: ColorMode,
-    scene_supported: bool,
-    selected_id: Option<&str>,
-    table_offset: usize,
-    scene_view: SceneView,
-    help_open: bool,
-    reduced_motion: bool,
-    scope: &super::Scope,
-) -> Vec<HitRegion> {
-    draw_view_scoped_with_help_scroll(
-        frame,
-        table,
-        warning,
-        now,
-        tick,
-        color_mode,
-        scene_supported,
-        selected_id,
-        table_offset,
-        scene_view,
-        help_open,
-        0,
-        reduced_motion,
-        scope,
-    )
+/// Everything used to paint one frame. The roster and navigation are borrowed
+/// so the scene, table and help card all see the same selection and scope.
+pub(super) struct Screen<'a> {
+    pub table: &'a AgentTable,
+    pub navigation: &'a Navigation,
+    pub warning: Option<&'a str>,
+    pub capabilities: TerminalCapabilities,
+    pub now: UtcDateTime,
+    pub tick: u64,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn draw_view_scoped_with_help_scroll(
-    frame: &mut Frame<'_>,
-    table: &AgentTable,
-    warning: Option<&str>,
-    now: UtcDateTime,
-    tick: u64,
-    color_mode: ColorMode,
-    scene_supported: bool,
-    selected_id: Option<&str>,
-    table_offset: usize,
-    scene_view: SceneView,
-    help_open: bool,
-    help_scroll: u16,
-    reduced_motion: bool,
-    scope: &super::Scope,
-) -> Vec<HitRegion> {
-    let area = frame.area();
-    let agents = table.scoped_agents(scope.id.as_deref()).collect::<Vec<_>>();
-    let selected = selected_id.and_then(|id| agents.iter().copied().find(|agent| agent.id == id));
-    let composition = (scene_view == SceneView::Kitchen && scene_supported)
-        .then(|| compute_kitchen_composition(area.width, area.height, agents.len()))
-        .flatten();
-    if !scene_supported || (scene_view == SceneView::Kitchen && composition.is_none()) {
-        let mut hits = match scene_view {
-            SceneView::Kitchen => view::draw_scoped_with_hits(
-                frame,
-                table,
-                warning,
-                now,
-                motion_tick(tick, reduced_motion),
-                selected_id,
-                table_offset,
-                scope,
+impl Screen<'_> {
+    fn draw_header(&self, frame: &mut Frame<'_>, area: Rect, widths: &[u16]) -> u16 {
+        let (title, source) = view::scoped_header(self.table, &self.navigation.scope);
+        let mode = self.capabilities.color_mode;
+        render_line(
+            frame,
+            area,
+            theme::KITCHEN_GUTTER,
+            1,
+            widths[0],
+            Line::styled(
+                title,
+                Style::default()
+                    .fg(mapped(theme::TEXT, mode))
+                    .add_modifier(Modifier::BOLD),
             ),
+        );
+        draw_lines(
+            frame,
+            area,
+            2,
+            widths,
+            &source,
+            Style::default().fg(mapped(theme::DIM, mode)),
+        )
+    }
+
+    // Both presentations use the same whole hints. Keep the web warning and
+    // the way out visible before spending space on optional shortcuts.
+    pub(super) fn footer(&self, width: u16) -> String {
+        let selected = self.navigation.selection().is_some();
+        let board = format!("86 {}/{BOARD_CAP}", self.table.board().len());
+        let mut status = self
+            .warning
+            .map(view::sanitize_external)
+            .unwrap_or_default();
+        let mut remaining = usize::from(width).saturating_sub(view::display_width(&status));
+        let (primary, short) = match (selected, self.navigation.view) {
+            (true, _) => (KEY_ESC_CLOSE, "Esc"),
+            (false, SceneView::Kitchen) => (KEY_QUIT_ESC, KEY_QUIT),
+            (false, SceneView::Freezer) => (KEY_ESC_KITCHEN, "Esc"),
+        };
+        let needed = primary.len() + if status.is_empty() { 0 } else { 3 };
+        let close = if remaining >= needed { primary } else { short };
+        if !status.is_empty() && remaining >= needed + "Web ".len() {
+            status.insert_str(0, "Web ");
+            remaining -= "Web ".len();
+        }
+        let mut hint = |key: &str| view::push_shortcut(&mut status, &mut remaining, key);
+        hint(close);
+        if !self.table.disconnected()
+            && self
+                .table
+                .scoped_agents(self.navigation.scope.id.as_deref())
+                .any(AgentRecord::is_blocked)
+        {
+            hint(KEY_BLOCKED);
+        }
+        hint(KEY_HELP);
+        hint(&board);
+        if self.navigation.view == SceneView::Kitchen {
+            hint(KEY_FREEZER);
+            hint(KEY_SCOPE);
+            hint(KEY_ALL);
+            hint("R recap");
+            hint(KEY_SELECT);
+        } else {
+            hint(KEY_INSPECT);
+            hint(KEY_KITCHEN);
+            hint(KEY_QUIT);
+        }
+        status
+    }
+
+    fn draw_footer(&self, frame: &mut Frame<'_>, area: Rect) {
+        let gutter = theme::KITCHEN_GUTTER;
+        let width = area.width.saturating_sub(2 * gutter);
+        let style = Style::default().fg(mapped(theme::DIM, self.capabilities.color_mode));
+        render_line(
+            frame,
+            area,
+            gutter,
+            area.height.saturating_sub(1),
+            width,
+            Line::styled(self.footer(width), style),
+        );
+    }
+
+    pub fn draw(&self, frame: &mut Frame<'_>) -> (usize, Vec<HitRegion>) {
+        let nav = self.navigation;
+        let area = frame.area();
+        let selected_id = nav.selection();
+        let (offset, hits) = match nav.view {
             SceneView::Freezer => {
-                view::draw_freezer_scoped(frame, table, warning, now, selected_id);
-                Vec::new()
+                draw_freezer(frame, self);
+                (nav.offset, Vec::new())
+            }
+            SceneView::Kitchen => {
+                let agents = self
+                    .table
+                    .scoped_agents(nav.scope.id.as_deref())
+                    .collect::<Vec<_>>();
+                let composition = self
+                    .capabilities
+                    .scene_supported
+                    .then(|| compute_kitchen_composition(area.width, area.height, agents.len()))
+                    .flatten();
+                if let Some(composition) = composition {
+                    let kitchen_area =
+                        Rect::new(area.x, area.y, area.width, composition.scene_height);
+                    let table_area = Rect::new(
+                        area.x,
+                        kitchen_area.bottom(),
+                        area.width,
+                        composition.table_height,
+                    );
+                    let mut hits =
+                        draw_kitchen(frame, kitchen_area, self, &composition.layout, &agents);
+                    let (offset, rows) = view::render_stats_table(
+                        frame,
+                        table_area,
+                        &agents,
+                        selected_id,
+                        nav.offset,
+                        self.now,
+                    );
+                    hits.extend(rows);
+                    (offset, hits)
+                } else {
+                    view::draw_table(frame, self, &agents)
+                }
             }
         };
-        if help_open {
-            draw_help(frame, table, color_mode, selected, help_scroll);
-            hits.clear();
+        if let Some(scroll) = nav.help_scroll() {
+            let selected = self
+                .table
+                .scoped_agents(nav.scope.id.as_deref())
+                .find(|agent| Some(agent.id.as_str()) == selected_id);
+            draw_help(
+                frame,
+                self.table,
+                self.capabilities.color_mode,
+                selected,
+                scroll,
+            );
+            return (nav.offset, Vec::new());
         }
-        return hits;
+        (offset, hits)
     }
-    let mut hits = match scene_view {
-        SceneView::Freezer => {
-            draw_freezer(
-                frame,
-                area,
-                table,
-                warning,
-                now,
-                tick,
-                color_mode,
-                selected_id,
-                table_offset,
-                reduced_motion,
-                scope,
-            );
-            Vec::new()
-        }
-        SceneView::Kitchen => {
-            let Some(composition) = composition else {
-                return Vec::new();
-            };
-            let scene_area = Rect::new(area.x, area.y, area.width, composition.scene_height);
-            let table_area = Rect::new(
-                area.x,
-                area.y + composition.scene_height,
-                area.width,
-                composition.table_height,
-            );
-            let mut hits = draw_kitchen(
-                frame,
-                scene_area,
-                table,
-                warning,
-                now,
-                tick,
-                color_mode,
-                selected_id,
-                table_offset,
-                reduced_motion,
-                scope,
-            );
-            let (_, table_hits) = view::render_stats_table(
-                frame,
-                table_area,
-                &agents,
-                selected_id,
-                table_offset,
-                now,
-            );
-            hits.extend(table_hits);
-            hits
-        }
-    };
-    if help_open {
-        draw_help(frame, table, color_mode, selected, help_scroll);
-        hits.clear();
-    }
-    hits
 }
 
 pub(crate) fn draw_recap(
@@ -664,80 +652,33 @@ pub(crate) fn draw_recap(
     view::draw_service_recap(frame, table, scope, super::unix_millis(now), offset)
 }
 
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn draw_view_scoped(
-    frame: &mut Frame<'_>,
-    table: &AgentTable,
-    warning: Option<&str>,
-    now: UtcDateTime,
-    tick: u64,
-    color_mode: ColorMode,
-    scene_supported: bool,
-    selected_id: Option<&str>,
-    table_offset: usize,
-    scene_view: SceneView,
-    help_open: bool,
-    reduced_motion: bool,
-    scope: &super::Scope,
-) {
-    let _ = draw_view_scoped_with_hits(
-        frame,
-        table,
-        warning,
-        now,
-        tick,
-        color_mode,
-        scene_supported,
-        selected_id,
-        table_offset,
-        scene_view,
-        help_open,
-        reduced_motion,
-        scope,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
 fn draw_kitchen(
     frame: &mut Frame<'_>,
     area: Rect,
-    table: &AgentTable,
-    warning: Option<&str>,
-    now: UtcDateTime,
-    tick: u64,
-    color_mode: ColorMode,
-    selected_id: Option<&str>,
-    table_offset: usize,
-    reduced_motion: bool,
-    scope: &super::Scope,
+    screen: &Screen<'_>,
+    layout: &SceneLayout,
+    agents: &[&AgentRecord],
 ) -> Vec<HitRegion> {
-    let agents = table.scoped_agents(scope.id.as_deref()).collect::<Vec<_>>();
-    let LayoutDecision::Scene(layout) =
-        compute_layout(area.width, area.height.saturating_mul(2), agents.len())
-    else {
-        if area == frame.area() {
-            view::draw_scoped(
-                frame,
-                table,
-                warning,
-                now,
-                motion_tick(tick, reduced_motion),
-                selected_id,
-                table_offset,
-                scope,
-            );
-        }
-        return Vec::new();
-    };
-
+    let Screen {
+        table,
+        now,
+        tick,
+        navigation,
+        capabilities,
+        ..
+    } = *screen;
+    let TerminalCapabilities {
+        color_mode,
+        reduced_motion,
+        ..
+    } = capabilities;
+    let selected_id = navigation.selection();
     let mut canvas = PixelCanvas::new(
         area.width,
         area.height.saturating_mul(2),
-        theme::BG,
+        theme::WALL,
         color_mode,
     );
-    canvas.clear(theme::WALL);
     let floor_y = theme::KITCHEN_HEADER_BAND.saturating_add(theme::KITCHEN_PASS_BAND);
     canvas.fill_rect(
         0,
@@ -782,7 +723,7 @@ fn draw_kitchen(
         theme::KITCHEN_PASS_EDGE_HEIGHT.into(),
         theme::STEEL_LO,
     );
-    for (station, agent) in layout.stations.iter().copied().zip(&agents) {
+    for (station, agent) in layout.stations.iter().copied().zip(agents) {
         canvas.fill_rect(
             i32::from(station.x + theme::KITCHEN_STATION_SHADOW_X_INSET),
             i32::from(station.y + theme::KITCHEN_STATION_SHADOW_Y_INSET),
@@ -831,90 +772,22 @@ fn draw_kitchen(
         area,
     );
 
-    let (title, source) = view::status_lines(
-        table.mode(),
-        table.source_status(),
-        table.source_diagnostic(),
-        table.agents().count(),
-    );
-    render_line(
+    let padding = 2 * theme::KITCHEN_GUTTER;
+    let service_width = layout.board.x.saturating_sub(padding);
+    screen.draw_header(
         frame,
         area,
-        theme::KITCHEN_GUTTER,
-        1,
-        area.width
-            .saturating_sub(theme::KITCHEN_GUTTER.saturating_mul(2)),
-        Line::from(vec![Span::styled(
-            title,
-            Style::default()
-                .fg(mapped(theme::TEXT, color_mode))
-                .add_modifier(Modifier::BOLD),
-        )]),
+        &[area.width.saturating_sub(padding), service_width],
     );
-    let source_width = area
-        .width
-        .saturating_sub(theme::KITCHEN_GUTTER.saturating_mul(2));
-    let source = format!("{source} · {}", view::scope_summary(table, scope));
-    let (source_first, source_overflow) = split_line(&source, usize::from(source_width));
-    render_line(
+    let (attention, counts) = view::service_lines(screen);
+    draw_lines(
         frame,
         area,
-        theme::KITCHEN_GUTTER,
-        2,
-        source_width,
-        Line::styled(
-            source_first,
-            Style::default().fg(mapped(theme::DIM, color_mode)),
-        ),
-    );
-    if !source_overflow.is_empty() {
-        render_line(
-            frame,
-            area,
-            theme::KITCHEN_GUTTER,
-            3,
-            layout
-                .board
-                .x
-                .saturating_sub(theme::KITCHEN_GUTTER.saturating_mul(2)),
-            Line::styled(
-                source_overflow,
-                Style::default().fg(mapped(theme::DIM, color_mode)),
-            ),
-        );
-    }
-    let service_width = layout
-        .board
-        .x
-        .saturating_sub(theme::KITCHEN_GUTTER.saturating_mul(2));
-    let (service_first, service_overflow) = split_line(
-        &view::service_line(table, now, scope.id.as_deref()),
-        usize::from(service_width),
-    );
-    render_line(
-        frame,
-        area,
-        theme::KITCHEN_GUTTER,
         5,
-        service_width,
-        Line::styled(
-            service_first,
-            Style::default().fg(mapped(theme::TEXT, color_mode)),
-        ),
+        &[service_width; 2],
+        &counts,
+        Style::default().fg(mapped(theme::TEXT, color_mode)),
     );
-    if !service_overflow.is_empty() {
-        render_line(
-            frame,
-            area,
-            theme::KITCHEN_GUTTER,
-            6,
-            service_width,
-            Line::styled(
-                service_overflow,
-                Style::default().fg(mapped(theme::TEXT, color_mode)),
-            ),
-        );
-    }
 
     let board_area = cell_rect(layout.board);
     frame.render_widget(
@@ -961,45 +834,23 @@ fn draw_kitchen(
         }
     }
 
-    let blocked = table.blocked_agents();
-    if blocked.is_empty() {
-        render_line(
-            frame,
-            area,
-            theme::KITCHEN_GUTTER.saturating_add(2),
-            layout.pass.y / 2,
-            layout.pass.width.saturating_sub(2),
-            Line::styled(
-                "— all stations clear —",
-                Style::default().fg(mapped(theme::TEXT, color_mode)),
-            ),
-        );
+    let urgent = !table.disconnected() && agents.iter().any(|agent| agent.is_blocked());
+    let style = if urgent {
+        Style::default()
+            .fg(mapped(theme::RED_HI, color_mode))
+            .bg(mapped(theme::PANEL2, color_mode))
+            .add_modifier(Modifier::BOLD)
     } else {
-        let elapsed = blocked_elapsed(blocked[0], now);
-        let name_width = usize::from(layout.pass.width.saturating_sub(2))
-            .saturating_sub(view::display_width("‼ BLOCKED    ") + view::display_width(&elapsed))
-            .saturating_sub(blocked.len().saturating_sub(1) * 2)
-            / blocked.len();
-        let names = blocked
-            .iter()
-            .map(|agent| view::station_display_name(agent, &agents, name_width))
-            .collect::<Vec<_>>()
-            .join(", ");
-        render_line(
-            frame,
-            area,
-            theme::KITCHEN_GUTTER.saturating_add(2),
-            layout.pass.y / 2,
-            layout.pass.width.saturating_sub(2),
-            Line::styled(
-                format!("‼ BLOCKED  {names}  {elapsed}"),
-                Style::default()
-                    .fg(mapped(theme::RED_HI, color_mode))
-                    .bg(mapped(theme::PANEL2, color_mode))
-                    .add_modifier(Modifier::BOLD),
-            ),
-        );
-    }
+        Style::default().fg(mapped(theme::TEXT, color_mode))
+    };
+    render_line(
+        frame,
+        area,
+        theme::KITCHEN_GUTTER + 2,
+        layout.pass.y / 2,
+        layout.pass.width.saturating_sub(2),
+        Line::styled(attention, style),
+    );
 
     let mut hits = Vec::with_capacity(agents.len());
     for (station, agent) in layout.stations.iter().copied().zip(agents.iter().copied()) {
@@ -1009,7 +860,7 @@ fn draw_kitchen(
             agent_id: agent.id.clone(),
             table_row: false,
         });
-        let blocked = agent.state == AgentState::Blocked;
+        let blocked = agent.is_blocked() && !table.disconnected();
         let selected = selected_id == Some(agent.id.as_str());
         frame.render_widget(
             Block::default()
@@ -1032,11 +883,10 @@ fn draw_kitchen(
             pane_rect(area, station_area),
         );
 
-        let chip = if agent.session.tickets_text() == "Unavailable" {
-            " ?T ".into()
-        } else {
-            format!(" {}T ", agent.session.tickets)
-        };
+        let chip = agent
+            .session
+            .observed_tickets()
+            .map_or_else(|| " ?T ".to_owned(), |n| format!(" {n}T "));
         let chip_width = chip.chars().count() as u16;
         render_line(
             frame,
@@ -1054,7 +904,10 @@ fn draw_kitchen(
         );
 
         if blocked && station_area.height >= 3 {
-            let banner = format!("‼ BLOCKED {} ‼", blocked_elapsed(agent, now));
+            let banner = format!(
+                "‼ BLOCKED {} ‼",
+                format_runtime(view::elapsed_ms(agent, now).unwrap_or(0))
+            );
             let banner_width = banner.chars().count() as u16;
             let banner_x = station_area
                 .x
@@ -1090,7 +943,7 @@ fn draw_kitchen(
         let maximum_name = usize::from(available)
             .saturating_sub(view::display_width(&suffix) + 2)
             .max(1);
-        let display_name = view::station_display_name(agent, &agents, maximum_name);
+        let display_name = view::station_display_name(agent, agents, maximum_name);
         render_line(
             frame,
             area,
@@ -1133,62 +986,37 @@ fn draw_kitchen(
         );
     }
 
-    let keys = if selected_id.is_some() {
-        format!(
-            "{KEY_SELECT} · {KEY_SCOPE} · {KEY_ALL} · {KEY_FREEZER} · {KEY_ESC_CLOSE} · {KEY_QUIT}"
-        )
-    } else {
-        format!("{KEY_SCOPE} · {KEY_ALL} · {KEY_FREEZER} · {KEY_QUIT_ESC} · {KEY_HELP}")
-    };
-    let connection_width = area.width.saturating_sub(keys.chars().count() as u16 + 5);
-    let connection = footer_connection(table, warning, connection_width);
-    render_line(
-        frame,
-        area,
-        theme::KITCHEN_GUTTER,
-        area.height.saturating_sub(1),
-        connection_width,
-        Line::styled(
-            connection,
-            Style::default().fg(mapped(theme::DIM, color_mode)),
-        ),
-    );
-    render_line(
-        frame,
-        area,
-        area.width
-            .saturating_sub(keys.chars().count() as u16 + theme::KITCHEN_GUTTER),
-        area.height.saturating_sub(1),
-        keys.chars().count() as u16,
-        Line::styled(keys, Style::default().fg(mapped(theme::DIM, color_mode))),
-    );
+    screen.draw_footer(frame, area);
     hits
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_freezer(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    table: &AgentTable,
-    warning: Option<&str>,
-    now: UtcDateTime,
-    tick: u64,
-    color_mode: ColorMode,
-    selected_id: Option<&str>,
-    _table_offset: usize,
-    reduced_motion: bool,
-    scope: &super::Scope,
-) {
-    let ids = table
-        .board()
-        .iter()
-        .map(|entry| entry.id.as_str())
-        .collect::<Vec<_>>();
-    let Some(layout) = compute_freezer_layout(area.width, area.height.saturating_mul(2), &ids)
-    else {
-        if area == frame.area() {
-            view::draw_freezer_scoped(frame, table, warning, now, selected_id);
-        }
+fn draw_freezer(frame: &mut Frame<'_>, screen: &Screen<'_>) {
+    let Screen {
+        table,
+        tick,
+        navigation,
+        capabilities,
+        ..
+    } = *screen;
+    let TerminalCapabilities {
+        color_mode,
+        reduced_motion,
+        scene_supported,
+    } = capabilities;
+    let selected_id = navigation.selection();
+    let area = frame.area();
+    let layout = scene_supported
+        .then(|| {
+            let ids = table
+                .board()
+                .iter()
+                .map(|entry| entry.id.as_str())
+                .collect::<Vec<_>>();
+            compute_freezer_layout(area.width, area.height.saturating_mul(2), &ids)
+        })
+        .flatten();
+    let Some(layout) = layout else {
+        view::draw_freezer_table(frame, screen);
         return;
     };
     let mut canvas = PixelCanvas::new(
@@ -1197,7 +1025,6 @@ fn draw_freezer(
         theme::STEEL_LO,
         color_mode,
     );
-    canvas.clear(theme::STEEL_LO);
     canvas.fill_rect(
         theme::FREEZER_SHELL_INSET,
         theme::FREEZER_SHELL_INSET,
@@ -1348,7 +1175,7 @@ fn draw_freezer(
         draw_gravestone(&mut canvas, layout.floor);
     }
     let visible_board = &table.board()[table.board().len() - layout.spirits.len()..];
-    for (_, (slot, pose)) in visible_board.iter().zip(&layout.spirits) {
+    for (slot, pose) in &layout.spirits {
         draw_spirit(&mut canvas, *slot, *pose);
     }
     frame.render_widget(&canvas, area);
@@ -1364,74 +1191,16 @@ fn draw_freezer(
             .border_style(Style::default().fg(mapped(theme::STEEL, color_mode))),
         area,
     );
-    let (title, source) = view::status_lines(
-        table.mode(),
-        table.source_status(),
-        table.source_diagnostic(),
-        table.agents().count(),
-    );
+    let source_width = area.width.saturating_sub(2 * theme::KITCHEN_GUTTER);
+    let service_y = screen.draw_header(frame, area, &[source_width; 3]).max(4);
     render_line(
         frame,
         area,
-        2,
-        1,
-        area.width.saturating_sub(4),
-        Line::from(vec![Span::styled(
-            title,
-            Style::default()
-                .fg(mapped(theme::TEXT, color_mode))
-                .add_modifier(Modifier::BOLD),
-        )]),
-    );
-    let source_width = area.width.saturating_sub(4);
-    let source = format!("{source} · {}", view::scope_summary(table, scope));
-    let (source_first, source_overflow) = split_line(&source, usize::from(source_width));
-    let (source_second, source_remaining) = split_line(&source_overflow, usize::from(source_width));
-    render_line(
-        frame,
-        area,
-        2,
-        2,
+        theme::KITCHEN_GUTTER,
+        service_y,
         source_width,
         Line::styled(
-            source_first,
-            Style::default().fg(mapped(theme::DIM, color_mode)),
-        ),
-    );
-    if !source_overflow.is_empty() {
-        render_line(
-            frame,
-            area,
-            2,
-            3,
-            source_width,
-            Line::styled(
-                source_second,
-                Style::default().fg(mapped(theme::DIM, color_mode)),
-            ),
-        );
-        if !source_remaining.is_empty() {
-            render_line(
-                frame,
-                area,
-                2,
-                4,
-                source_width,
-                Line::styled(
-                    source_remaining.clone(),
-                    Style::default().fg(mapped(theme::DIM, color_mode)),
-                ),
-            );
-        }
-    }
-    render_line(
-        frame,
-        area,
-        2,
-        if !source_remaining.is_empty() { 5 } else { 4 },
-        source_width,
-        Line::styled(
-            view::service_line(table, now, None),
+            view::service_line(screen),
             Style::default().fg(mapped(theme::TEXT, color_mode)),
         ),
     );
@@ -1440,14 +1209,14 @@ fn draw_freezer(
         render_line(
             frame,
             area,
-            slot.x + slot.width.saturating_sub(name.chars().count() as u16) / 2,
+            slot.x + slot.width.saturating_sub(view::display_width(&name) as u16) / 2,
             slot.bottom().saturating_sub(theme::SPIRIT_LABEL_Y_INSET) / 2,
             slot.width,
             Line::styled(
                 name,
                 Style::default()
                     .fg(mapped(theme::TEXT, color_mode))
-                    .add_modifier(if selected_id == Some(entry.id.as_str()) {
+                    .add_modifier(if selected_id == Some(entry.lifetime_id.as_str()) {
                         Modifier::BOLD | Modifier::REVERSED
                     } else {
                         Modifier::BOLD
@@ -1494,31 +1263,7 @@ fn draw_freezer(
             ),
         );
     }
-    let keys = freezer_keys(
-        selected_id.is_some(),
-        area.width <= theme::FREEZER_COMPACT_FOOTER_MAX_WIDTH,
-    );
-    let connection_width = area.width.saturating_sub(keys.chars().count() as u16 + 5);
-    let connection = footer_connection(table, warning, connection_width);
-    render_line(
-        frame,
-        area,
-        2,
-        area.height.saturating_sub(1),
-        connection_width,
-        Line::styled(
-            connection,
-            Style::default().fg(mapped(theme::DIM, color_mode)),
-        ),
-    );
-    render_line(
-        frame,
-        area,
-        area.width.saturating_sub(keys.chars().count() as u16 + 2),
-        area.height.saturating_sub(1),
-        keys.chars().count() as u16,
-        Line::styled(keys, Style::default().fg(mapped(theme::DIM, color_mode))),
-    );
+    screen.draw_footer(frame, area);
 }
 
 #[cfg(test)]

@@ -1,14 +1,52 @@
 import { test, expect } from "@playwright/test";
-import { computeLayout } from "../client/src/scene/layout";
+import { stationNameSize, computeLayout } from "../client/src/scene/layout";
 import { visualOrigin } from "./visual-origin";
 import {
   watchErrors,
+  expectPreviewAssets,
+  openExplorer,
   sceneMetrics,
   placard,
   boxesIntersect,
   cycleSceneFocus,
   assertResponsiveScene,
 } from "./visual-helpers";
+
+test("uses the pixel font for the first station measurements even when it loads late", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.route("**/fonts/silkscreen-400.ttf", async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    await route.continue();
+  });
+  await page.goto("/?preset=blocked&agents=6&stats");
+  await expect
+    .poll(
+      async () =>
+        Object.keys((await sceneMetrics(page))?.stationNameBounds ?? {}).length,
+    )
+    .toBe(6);
+  const labels = Object.values((await sceneMetrics(page))!.stationNameBounds);
+  const layout = computeLayout(
+    1280,
+    720,
+    labels.map((label) => label.text),
+  );
+  const measured = await page.evaluate(
+    async ({ labels, size }) => {
+      const canvas = document.createElement("canvas").getContext("2d")!;
+      canvas.font = `${size}px Silkscreen, monospace`;
+      await document.fonts.load(canvas.font);
+      return labels.map((label) => canvas.measureText(label.text).width);
+    },
+    { labels, size: stationNameSize(layout.unit * layout.stations[0]!.scale) },
+  );
+  labels.forEach((label, i) =>
+    expect(label.width).toBeCloseTo(measured[i]!, 0),
+  );
+});
 
 test("reduced motion is static before blocked-scene startup in light and dinner themes", async ({
   page,
@@ -362,11 +400,9 @@ test("playground introduction exposes install and replay without expanding the e
     }),
     install = explorer.getByRole("link", { name: "Install for Herdr" }),
     replay = explorer.getByRole("button", { name: "Replay demo" });
-  await expect(
-    explorer.getByText("AI coding agents, at a glance"),
-  ).toBeVisible();
+  await expect(explorer.getByText("Herdr Mise")).toBeVisible();
   await expect(explorer.locator("p")).toContainText(
-    "a pixel-art kitchen for Herdr. Runs locally and read-only; it never controls agents. This playground uses deterministic demo data.",
+    "shows your local AI coding agents in a read-only kitchen.",
   );
   await expect(install).toBeVisible();
   await expect(install).toHaveAttribute(
@@ -382,7 +418,7 @@ test("playground introduction exposes install and replay without expanding the e
   // The introduction can be minimized and restored without losing the install.
   await explorer.getByRole("button", { name: "Minimize introduction" }).click();
   await expect(explorer).toHaveAttribute("data-minimized", "true");
-  await explorer.getByRole("button", { name: "Restore introduction" }).click();
+  await explorer.getByRole("button", { name: "Preview controls" }).click();
   await expect(explorer).not.toHaveAttribute("data-minimized", "true");
   // Wherever it fits beside the kitchen, the introduction is sized to its
   // content: no inner scrollbar, no page scroll, and clear of the 86 board,
@@ -421,19 +457,11 @@ test("playground introduction exposes install and replay without expanding the e
         canvas.height,
         Object.keys(metrics.stationCells),
       ),
-      boardWidth = Math.min(92 * layout.unit, canvas.width * 0.36),
-      board = {
-        x: (canvas.width - boardWidth) / 2 - 2 * layout.unit,
-        y: 2 * layout.unit,
-        width: boardWidth + 4 * layout.unit,
-        height:
-          Math.max(22 * layout.unit, layout.wall.height - 15 * layout.unit) +
-          4 * layout.unit,
-      };
+      board = metrics.board.frame;
     expect(surface.x + surface.width).toBeLessThanOrEqual(viewport.width);
     expect(surface.y + surface.height).toBeLessThanOrEqual(viewport.height);
     for (const rect of [
-      board,
+      ...(board ? [board] : []),
       layout.pass,
       ...Object.values(metrics.stationCells),
       ...Object.values(metrics.blockedPlacements).map(({ bell }) => bell),
@@ -490,7 +518,6 @@ for (const viewport of [
     await page.setViewportSize(viewport);
     await page.goto("/?preset=blocked&agents=1&stats");
     for (const count of [1, 6, 12]) {
-      await page.evaluate(() => localStorage.removeItem("mise-bell-hint"));
       await page.goto(`/?preset=blocked&agents=${count}&stats`);
       await expect
         .poll(
@@ -498,69 +525,58 @@ for (const viewport of [
             Object.keys((await sceneMetrics(page))?.stationCells ?? {}).length,
         )
         .toBeGreaterThan(0);
-      for (const dismissed of [false, true]) {
-        if (dismissed)
-          await page.getByRole("button", { name: "Got it" }).click();
-        {
-          await explorer.scrollIntoViewIfNeeded();
-          const surface = (await explorer.boundingBox())!,
-            canvas = (await page.locator(".canvasHost").boundingBox())!,
-            layout = computeLayout(
-              canvas.width,
-              canvas.height,
-              Array.from({ length: count }, (_, index) => String(index)),
-            ),
-            boardWidth = Math.min(92 * layout.unit, canvas.width * 0.36),
-            board = {
-              x: (canvas.width - boardWidth) / 2 - 2 * layout.unit,
-              y: 2 * layout.unit,
-              width: boardWidth + 4 * layout.unit,
-              height:
-                Math.max(
-                  22 * layout.unit,
-                  layout.wall.height - 15 * layout.unit,
-                ) +
-                4 * layout.unit,
-            },
-            metrics = (await sceneMetrics(page))!;
-          for (const rect of [
-            board,
-            layout.pass,
-            ...Object.values(metrics.stationCells),
-            ...Object.values(metrics.blockedPlacements).map(({ bell }) => bell),
-          ])
-            expect(
-              boxesIntersect(surface, {
-                ...rect,
-                x: canvas.x + rect.x,
-                y: canvas.y + rect.y,
-              }),
-              `${viewport.width}×${viewport.height}: explorer must clear kitchen controls`,
-            ).toBe(false);
-          for (const other of [
-            placard(page),
-            page.locator(".serviceStrip"),
-            page.getByRole("button", { name: "Open settings" }),
-            page.getByRole("button", { name: "Freezer" }),
-            page.locator(".kitchenPager"),
-            page.locator(".chromeTools"),
-            page.locator(".firstHint"),
-          ]) {
-            if (await other.isVisible())
-              expect(
-                boxesIntersect(surface, (await other.boundingBox())!),
-                `${viewport.width}×${viewport.height}: explorer must clear ${await other.getAttribute("class")}`,
-              ).toBe(false);
-          }
-          await install.click({ trial: true });
-          await replay.click({ trial: true });
+      expect(
+        await page.locator(".appShell").evaluate((shell) => ({
+          width: shell.scrollWidth - shell.clientWidth,
+          height: shell.scrollHeight - shell.clientHeight,
+        })),
+      ).toEqual({ width: 0, height: 0 });
+      const pager = page.locator(".kitchenPager");
+      if (await pager.count()) await expect(pager).toBeInViewport({ ratio: 1 });
+      const surface = (await explorer.boundingBox())!,
+        canvas = (await page.locator(".canvasHost").boundingBox())!,
+        layout = computeLayout(
+          canvas.width,
+          canvas.height,
+          Array.from({ length: count }, (_, index) => String(index)),
+        ),
+        metrics = (await sceneMetrics(page))!;
+      for (const rect of [
+        ...(metrics.board.frame ? [metrics.board.frame] : []),
+        layout.pass,
+        ...Object.values(metrics.stationCells),
+        ...Object.values(metrics.blockedPlacements).map(({ bell }) => bell),
+      ])
+        expect(
+          boxesIntersect(surface, {
+            ...rect,
+            x: canvas.x + rect.x,
+            y: canvas.y + rect.y,
+          }),
+          `${viewport.width}×${viewport.height}: explorer must clear kitchen controls`,
+        ).toBe(false);
+      for (const other of [
+        placard(page),
+        page.locator(".serviceStrip"),
+        page.getByRole("button", { name: "Open settings" }),
+        page.getByRole("button", { name: "Freezer" }),
+        page.locator(".kitchenPager"),
+        page.locator(".chromeTools"),
+      ]) {
+        if (await other.isVisible())
           expect(
-            await page.evaluate(
-              () => document.documentElement.scrollWidth <= innerWidth,
-            ),
-          ).toBe(true);
-        }
+            boxesIntersect(surface, (await other.boundingBox())!),
+            `${viewport.width}×${viewport.height}: explorer must clear ${await other.getAttribute("class")}`,
+          ).toBe(false);
       }
+      await openExplorer(page);
+      await install.click({ trial: true });
+      await replay.click({ trial: true });
+      expect(
+        await page.evaluate(
+          () => document.documentElement.scrollWidth <= innerWidth,
+        ),
+      ).toBe(true);
     }
   });
 }
@@ -581,10 +597,8 @@ test("preview explorer reloads shareable scenes and preserves larger URL rosters
       name: "Preview explorer",
     }),
     demoPlacard = placard(page);
-  await expect(explorer).toBeVisible();
-  await expect(demoPlacard).toContainText(
-    "Intentional preview — deterministic mock feed. Nothing here is real.",
-  );
+  await openExplorer(page);
+  await expect(demoPlacard).toContainText("Nothing here is real.");
   await explorer
     .getByRole("combobox", { name: "Scene" })
     .selectOption("blocked");
@@ -595,18 +609,21 @@ test("preview explorer reloads shareable scenes and preserves larger URL rosters
   await expect(
     page.locator('.stationA11yMirror button[aria-label*="Blocked —"]'),
   ).toHaveCount(2);
+  await openExplorer(page);
   await explorer.getByRole("combobox", { name: "Cooks" }).selectOption("0");
   await explorer.getByRole("button", { name: "Load preview" }).click();
   await expect(page).toHaveURL(
     /\?preset=blocked&agents=0&theme=dinner&stats=?$/,
   );
   await expect(page.locator(".stationA11yMirror button")).toHaveCount(0);
+  await openExplorer(page);
   await explorer.getByRole("combobox", { name: "Cooks" }).selectOption("12");
   await explorer.getByRole("combobox", { name: "Scene" }).selectOption("mixed");
   await explorer.getByRole("button", { name: "Load preview" }).click();
   await expect(page).toHaveURL(
     /\?preset=mixed&agents=12&theme=dinner&stats=?$/,
   );
+  await openExplorer(page);
   await expect(explorer.getByRole("combobox", { name: "Scene" })).toHaveValue(
     "mixed",
   );
@@ -654,6 +671,7 @@ test("preview explorer reloads shareable scenes and preserves larger URL rosters
   expect(boxesIntersect(explorerBox!, placardBox!)).toBe(false);
   await page.goto("/?preset=mixed&agents=30");
   await expect(page.locator(".disconnectScrim")).toHaveCount(0);
+  await openExplorer(page);
   await expect(explorer.getByRole("combobox", { name: "Cooks" })).toHaveValue(
     "30",
   );
@@ -864,21 +882,7 @@ test("TUI recording respects viewport bounds and serves local assets", async ({
   await expect(figureBox).toBeInViewport({ ratio: 1 });
   await page.setViewportSize({ width: 1000, height: 640 });
   await expect(figureBox).toBeInViewport({ ratio: 1 });
-  expect((await request.get("/tui-demo.gif")).status()).toBe(200);
-  expect((await request.get("/tui-demo-poster.png")).status()).toBe(200);
-  for (const [path, type] of [
-    ["/tui-demo.mp4", "video/mp4"],
-    ["/tui-demo.webm", "video/webm"],
-    ["/tui-demo.vtt", "text/vtt"],
-  ]) {
-    const response = await request.get(path);
-    expect(response.status()).toBe(200);
-    expect(response.headers()["content-type"]).toContain(type);
-  }
-  const captions = await (await request.get("/tui-demo.vtt")).text();
-  expect(captions.startsWith("WEBVTT")).toBe(true);
-  expect(captions).toContain("[b] Jump straight to the cook blocked");
-  expect((await request.get("/og.png")).status()).toBe(200);
+  await expectPreviewAssets(request);
   await expect(page.locator('meta[property="og:image"]')).toHaveAttribute(
     "content",
     "https://herdr-mise.s11a.com/og.png",
@@ -939,15 +943,15 @@ test("reduced motion starts stopped and allows explicit TUI video playback", asy
   expect((await request.get("/tui-demo-poster.png")).status()).toBe(200);
 });
 
-test("semantic station controls are AX-only Tab exclusions and restore focus after details close", async ({
+test("station controls share one tab stop and restore focus after details close", async ({
   page,
 }) => {
   await page.emulateMedia({ reducedMotion: "reduce" });
-  await page.goto("/?preset=working&agents=2");
+  await page.goto("/?preset=working&agents=2&stats");
   const station = page.getByRole("button", {
     name: "mise-01, Working — on the fire, open details",
   });
-  await expect(station).toHaveAttribute("tabindex", "-1");
+  await expect(station).toHaveAttribute("tabindex", "0");
   await station.evaluate((element) => (element as HTMLButtonElement).click());
   const panel = page.getByRole("complementary", { name: "mise-01 details" });
   await expect(panel).toBeVisible();
@@ -957,7 +961,14 @@ test("semantic station controls are AX-only Tab exclusions and restore focus aft
     page.getByRole("complementary", { name: "mise-01 details" }),
   ).toHaveCount(0);
   await expect(station).toBeFocused();
+  // A stationary pointer must not override the cook chosen by keyboard.
+  const first = Object.values((await sceneMetrics(page))!.stationCells)[0]!;
+  await page.mouse.move(first.x + first.width / 2, first.y + first.height / 2);
+  const tooltip = page.getByRole("tooltip");
+  await expect(tooltip).toContainText("mise-01");
   await page.keyboard.press("ArrowRight");
+  await expect(tooltip).toContainText("mise-02");
+  await expect(station).toHaveAttribute("tabindex", "-1");
   await expect(
     page.getByRole("button", {
       name: "mise-02, Working — on the fire, open details",
@@ -977,7 +988,24 @@ test("settings restores focus to its visible trigger", async ({ page }) => {
   await expect(trigger).toBeFocused();
 });
 
-test("narrow demo service recap stays clickable beside settings and placard", async ({
+test("six cooks fit in the recap without scrolling past the summary", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.goto("/?preset=mixed&agents=6");
+  const recap = page.locator(".serviceRecap");
+  await recap.locator("summary").click();
+  await expect(recap.locator("tbody tr")).toHaveCount(6);
+  for (const viewport of [
+    { width: 1280, height: 720 },
+    { width: 390, height: 844 },
+  ]) {
+    await page.setViewportSize(viewport);
+    await expect(recap.locator("tbody tr").last()).toBeInViewport({ ratio: 1 });
+  }
+});
+
+test("narrow demo opens one panel at a time and closes it on an outside click", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 400, height: 700 });
@@ -988,30 +1016,34 @@ test("narrow demo service recap stays clickable beside settings and placard", as
   // Playwright refuses the click if the placard or panel intercepts it.
   await recap.locator("summary").click();
   await expect(recap).toHaveAttribute("open");
-  // The recap is three explicit groups; metric labels live in <dt> cells.
+  await expect(
+    page.getByRole("complementary", { name: "Settings" }),
+  ).toHaveCount(0);
+  await page.mouse.click(4, 200);
+  await expect(recap).not.toHaveAttribute("open");
+  await recap.locator("summary").click();
   await expect(recap.locator("thead th")).toHaveText([
-    "Identity",
-    "Waits",
-    "Service",
+    "Cook",
+    "Blocked",
+    "Working",
   ]);
-  expect(await recap.locator("tbody dt").allTextContents()).toEqual(
-    expect.arrayContaining([
-      "Blocked time",
-      "Median wait",
-      "Worst wait",
-      "Blocked occurrences",
-      "Working",
-      "Plated",
-      "86’d",
-    ]),
+  const row = recap.locator("tbody tr").first();
+  await expect(row.locator("td").first()).toContainText(
+    /1 wait.*Median.*Worst/,
   );
+  await expect(row.locator("td").last()).toContainText("0 plated · 0 ended");
+  await expect(
+    recap.getByRole("navigation", { name: "Recap pages" }),
+  ).toHaveCount(0);
   await page.setViewportSize({ width: 320, height: 700 });
   await page.goto("/?preset=blocked&agents=30");
   await page.getByRole("button", { name: "Open settings" }).click();
   await recap.locator("summary").click();
   const content = recap.locator(":scope > div");
   await expect(content).toBeInViewport({ ratio: 1 });
-  // The open recap stacks above the settings panel rather than behind it.
+  await expect(
+    page.getByRole("complementary", { name: "Settings" }),
+  ).toHaveCount(0);
   expect(
     await content.evaluate((element) => {
       const box = element.getBoundingClientRect();
@@ -1053,7 +1085,11 @@ test("chrome surfaces honor reduced transparency without obscuring attention", a
     ),
   ).toBe(true);
 
-  for (const selector of [".serviceStrip", ".chromeTools", ".visualExplorer"]) {
+  for (const selector of [
+    ".serviceStrip",
+    ".chromeFooter",
+    ".visualExplorer",
+  ]) {
     const surface = page.locator(selector).first();
     await expect(surface).toBeVisible();
     const styles = await surface.evaluate((element) => {
@@ -1065,9 +1101,18 @@ test("chrome surfaces honor reduced transparency without obscuring attention", a
     });
     // Persistent chrome falls back to an opaque, unblurred surface.
     expect(["none", ""]).toContain(styles.backdrop);
-    expect(styles.background).not.toMatch(/rgba?\([^)]*,\s*0?\.\d+\s*\)/);
+    expect(styles.background).toMatch(/^rgb\(/);
   }
-  // The attention summary stays visible over the opaque fallback.
+  // Test the built stylesheet in both directions. A missing blur would also
+  // pass the opaque checks, even when the browser supports it.
+  await client.send("Emulation.setEmulatedMedia", {
+    features: [
+      { name: "prefers-reduced-transparency", value: "no-preference" },
+    ],
+  });
+  const explorer = page.locator(".visualExplorer");
+  await expect(explorer).toHaveCSS("backdrop-filter", /^blur\(.+\)$/);
+  await expect(explorer).toHaveCSS("background-color", /^rgba\(/);
   const summary = page.getByRole("region", {
     name: "Observed service summary",
   });
@@ -1086,12 +1131,27 @@ test("station details open on the roomier side with the pane locator in view", a
   await station.evaluate((element: HTMLElement) => element.click());
   const details = page.getByRole("complementary", { name: "Codex details" });
   await expect(details).toBeVisible();
-  // The card opens on the roomier side of the station (above it here) so the
-  // pane locator and its Copy control are in view without scrolling the card.
-  await expect(details).toHaveAttribute("data-placement", "above");
+  // Prefer the side with more usable space, including the blocked action above it.
+  const { stations } = computeLayout(
+    1280,
+    720,
+    Array.from({ length: 6 }, (_, i) => String(i)),
+  );
+  const anchor = stations[0]!,
+    strip = (await page.locator(".serviceStrip").boundingBox())!;
   const locator = details.getByRole("button", { name: "Copy locator" }),
     locatorBox = (await locator.boundingBox())!,
     detailsBox = (await details.boundingBox())!;
+  const roomAbove =
+      anchor.y -
+      (detailsBox.x < strip.x + strip.width ? strip.y + strip.height + 8 : 8),
+    roomBelow = 720 - 8 - (anchor.y + anchor.height);
+  await expect(details).toHaveAttribute(
+    "data-placement",
+    roomAbove > roomBelow ? "above" : "below",
+  );
+  expect(boxesIntersect(detailsBox, anchor)).toBe(false);
+  expect(boxesIntersect(detailsBox, strip)).toBe(false);
   expect(await details.evaluate((element) => element.scrollTop)).toBe(0);
   expect(locatorBox.y).toBeGreaterThanOrEqual(detailsBox.y);
   expect(locatorBox.y + locatorBox.height).toBeLessThanOrEqual(

@@ -14,7 +14,7 @@ use futures_util::{SinkExt, StreamExt};
 use rust_embed::RustEmbed;
 use std::{borrow::Cow, sync::Arc, time::Duration};
 
-use crate::protocol::{AgentStateEvent, PROTOCOL_VERSION};
+use crate::protocol::{AgentRecord, AgentStateEvent, DeltaOperation, PROTOCOL_VERSION};
 
 #[derive(RustEmbed)]
 #[folder = "$OUT_DIR/embedded-dist/"]
@@ -24,7 +24,7 @@ struct Assets;
 const EMBEDDED_ASSET_MODE: &str = env!("HERDR_MISE_ASSET_MODE");
 
 struct ServiceState {
-    feed: Arc<Feed>,
+    feed: Feed,
     port: u16,
     extra_origins: Vec<String>,
 }
@@ -38,7 +38,7 @@ pub fn router_with_extra_origins(feed: Feed, port: u16, extra_origins: Vec<Strin
         .route("/ws", get(ws))
         .fallback(get(static_asset))
         .with_state(Arc::new(ServiceState {
-            feed: Arc::new(feed),
+            feed,
             port,
             extra_origins,
         }))
@@ -101,67 +101,70 @@ fn allowed_origin(headers: &HeaderMap, port: u16, extra_origins: &[String]) -> b
         || origin == format!("http://127.0.0.1:{port}")
         || extra_origins.iter().any(|extra| extra == origin)
 }
-async fn client(socket: WebSocket, feed: Arc<Feed>, include_inspection_identity: bool) {
-    let mut health = feed.subscribe_health();
-    let (mut changes, initial_snapshot) = feed.subscribe_snapshot().await;
+async fn client(socket: WebSocket, feed: Feed, include_inspection_identity: bool) {
+    use tokio::sync::broadcast::error::RecvError;
+
+    let (mut changes, first) = feed.subscribe_snapshot().await;
     let (mut output, mut input) = socket.split();
-    if !*health.borrow() {
-        if let Ok(snapshot) = serialize_event(&feed.snapshot().await, include_inspection_identity) {
-            let _ = send_bounded(&mut output, Message::Text(snapshot.into())).await;
-        }
-        let _ = send_bounded(&mut output, Message::Close(None)).await;
-        return;
-    }
-    let Ok(snapshot) = serialize_event(&initial_snapshot, include_inspection_identity) else {
-        return;
-    };
-    if !send_bounded(&mut output, Message::Text(snapshot.into())).await {
-        return;
-    }
     let mut heartbeat = tokio::time::interval(Duration::from_secs(1));
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     heartbeat.tick().await;
+    let mut initial = Some(first);
     loop {
-        tokio::select! {
-            changed=health.changed()=>if changed.is_err() || !*health.borrow() {
-                if let Ok(snapshot) = serialize_event(&feed.snapshot().await, include_inspection_identity) {
-                    let _ = send_bounded(&mut output, Message::Text(snapshot.into())).await;
-                }
-                let _=send_bounded(&mut output, Message::Close(None)).await;
-                break
+        let mut event = match initial.take() {
+            Some(snapshot) => snapshot,
+            None => tokio::select! {
+                message = input.next() => match message {
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return,
+                    _ => continue,
+                },
+                result = changes.recv() => match result {
+                    Ok(event) => event,
+                    Err(RecvError::Lagged(_)) => {
+                        let (cursor, snapshot) = feed.subscribe_snapshot().await;
+                        changes = cursor;
+                        snapshot
+                    }
+                    Err(RecvError::Closed) => return,
+                },
+                _ = heartbeat.tick() => AgentStateEvent::Heartbeat { version: PROTOCOL_VERSION },
             },
-            message=input.next()=>match message { Some(Ok(Message::Close(_)))|None|Some(Err(_))=>break, _=>{} },
-            event=changes.recv()=>match event { Ok(event)=> { let Ok(text)=serialize_event(&event, include_inspection_identity) else{continue}; if !send_bounded(&mut output, Message::Text(text.into())).await {break} }, Err(tokio::sync::broadcast::error::RecvError::Lagged(_))=> { let (cursor, snapshot) = feed.subscribe_snapshot().await; changes = cursor; let Ok(text)=serialize_event(&snapshot, include_inspection_identity) else{continue}; if !send_bounded(&mut output, Message::Text(text.into())).await {break} }, Err(_)=>break },
-            _=heartbeat.tick()=> { let event=AgentStateEvent::Heartbeat{version:PROTOCOL_VERSION}; let Ok(text)=serialize_event(&event, include_inspection_identity) else{continue}; if !send_bounded(&mut output, Message::Text(text.into())).await {break} }
+        };
+        if !include_inspection_identity {
+            omit_inspection_identity(&mut event);
+        }
+        let Ok(text) = serde_json::to_string(&event) else {
+            return;
+        };
+        if !send_bounded(&mut output, Message::Text(text.into())).await {
+            return;
+        }
+        if event.disconnected() {
+            let _ = send_bounded(&mut output, Message::Close(None)).await;
+            return;
         }
     }
 }
-fn serialize_event(
-    event: &AgentStateEvent,
-    include_inspection_identity: bool,
-) -> Result<String, serde_json::Error> {
-    let mut value = serde_json::to_value(event)?;
-    if !include_inspection_identity {
-        if let Some(agents) = value
-            .get_mut("agents")
-            .and_then(serde_json::Value::as_array_mut)
-        {
-            for agent in agents {
-                if let Some(agent) = agent.as_object_mut() {
-                    agent.remove("paneId");
-                    agent.remove("agentKind");
-                }
-            }
+
+fn omit_inspection_identity(event: &mut AgentStateEvent) {
+    let omit = |agent: &mut AgentRecord| {
+        agent.pane_id = None;
+        agent.agent_kind = None;
+    };
+    match event {
+        AgentStateEvent::Snapshot { agents, .. } => agents.iter_mut().for_each(omit),
+        AgentStateEvent::Delta {
+            operation: DeltaOperation::Upsert { agent },
+            ..
+        } => omit(agent),
+        AgentStateEvent::Delta {
+            operation: DeltaOperation::Remove { .. },
+            ..
         }
-        if let Some(agent) = value
-            .get_mut("agent")
-            .and_then(serde_json::Value::as_object_mut)
-        {
-            agent.remove("paneId");
-            agent.remove("agentKind");
-        }
+        | AgentStateEvent::Heartbeat { .. } => {}
     }
-    serde_json::to_string(&value)
 }
+
 async fn send_bounded<S: futures_util::Sink<Message> + Unpin>(
     output: &mut S,
     message: Message,

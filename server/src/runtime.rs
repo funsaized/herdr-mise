@@ -3,7 +3,7 @@ use std::{env::VarError, net::SocketAddr};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
-use crate::{feed::Feed, service, tui::BindWarning};
+use crate::{feed::Feed, service};
 
 pub const HTTP_ADDRESS: SocketAddr =
     SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 8686);
@@ -12,14 +12,12 @@ pub fn parse_http_port(value: Option<&str>) -> Result<u16, String> {
     let Some(value) = value else {
         return Ok(HTTP_ADDRESS.port());
     };
-    let value = value.trim();
-    let port = value
+    value
+        .trim()
         .parse::<u16>()
-        .map_err(|_| "HERDR_MISE_PORT: expected an integer from 1024 to 65535".to_string())?;
-    if port < 1024 {
-        return Err("HERDR_MISE_PORT: expected an integer from 1024 to 65535".to_string());
-    }
-    Ok(port)
+        .ok()
+        .filter(|port| *port >= 1024)
+        .ok_or_else(|| "HERDR_MISE_PORT: expected an integer from 1024 to 65535".to_string())
 }
 
 pub fn parse_http_port_env(value: Result<String, VarError>) -> Result<u16, String> {
@@ -64,24 +62,6 @@ pub fn parse_command(args: impl IntoIterator<Item = String>) -> Result<Command, 
             "{HELP}\n\nUnexpected arguments: {}",
             args.join(" ")
         )),
-    }
-}
-
-pub async fn bind_for_tui(address: SocketAddr, warning: &mut BindWarning) -> Option<TcpListener> {
-    downgrade_tui_bind(TcpListener::bind(address).await, address, warning)
-}
-
-pub fn downgrade_tui_bind<T>(
-    result: Result<T, std::io::Error>,
-    address: SocketAddr,
-    warning: &mut BindWarning,
-) -> Option<T> {
-    match result {
-        Ok(listener) => Some(listener),
-        Err(error) => {
-            warning.set_once(format!("HTTP unavailable at {address}: {error}"));
-            None
-        }
     }
 }
 

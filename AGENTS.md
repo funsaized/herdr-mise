@@ -1,57 +1,36 @@
 # herdr-mise
 
-A read-only kitchen view of local Herdr agents. The Rust binary serves an
-embedded React/Pixi browser client and a ratatui TUI from one shared Feed.
+Help someone spot the waiting cook and find the right Herdr pane at a glance.
+Mise is read-only. Never approve, prompt, kill or control sessions, or read
+their output. Keep real, sample, disconnected and connected-empty views distinct.
 
 ## Working agreement
 
-- Work from the user's task or accepted GitHub issue. Inspect callers and the
-  smallest relevant source path before editing. Keep unrelated work intact.
-- Use direct repository tools and ordinary branches/PRs. Scope, decisions and
-  review belong in the issue/PR; CI logs are the execution record.
-- Make the smallest root-cause change. Add abstractions only for existing needs.
-- Preserve the read-only product boundary: no approving, prompting, killing,
-  reading agent output, or remote control of sessions.
-- Keep Herdr normalization in `server/src/adapter.rs`, shared source state in
-  `feed.rs`, transport in `service.rs`, and presentation in the browser/TUI.
-- Preserve truthful Live/Demo/Disconnected/Empty states, stable terminal identity,
-  bounded resources, loopback binding, and WebSocket Origin validation.
-- React owns controls and accessibility; Pixi owns the scene and animation.
-  Keep browser tokens in `client/src/theme/` and TUI tokens in `tui/theme.rs`.
-  Blocked state must use text/shape as well as color. Respect reduced motion.
-- Keep protocol facts in `protocol/` and compatibility pins/fixtures in
-  `compatibility/herdr.json`. Fixtures must be sanitized.
+- Start from the user’s task or an accepted issue. Inspect callers and the
+  relevant source. Fix the cause with the smallest change. Protect unrelated work.
+- Use repository tools and ordinary branches. Keep scope and review in issues
+  and PRs. CI logs record the run.
+- Herdr normalization lives in `server/src/adapter.rs`, shared state in `feed.rs`,
+  transport in `service.rs`. Preserve terminal identity, resource bounds,
+  loopback binding and WebSocket Origin checks.
+- React owns controls and accessibility, Pixi the scene and animation. Keep
+  tokens in `client/src/theme/` and `server/src/tui/theme.rs`. Pair color with
+  text or shape for blocked cooks and respect reduced motion.
+- Keep protocol facts in `protocol/` and compatibility pins and sanitized
+  fixture references in `compatibility/herdr.json`.
 
-## Setup and verification
+## Verification
 
-Requires Node 22+ and the Rust toolchain in `rust-toolchain.toml`:
+Follow [setup](CONTRIBUTING.md#setup) and [verification](docs/local-verification.md).
+Use Herdr fixtures across the adapter, Feed, WebSocket and TUI. Exercise browser
+interactions with Testing Library or Playwright. Confirm focused tests ran.
+Run one build or test at a time per checkout. `npm run verify` covers fallback
+assets before embedding the browser. [Media](docs/product-demo.md) is opt-in.
 
-```sh
-npm ci
-npm ci --prefix client
-npm run doctor
-```
+Report commands, results, blockers and retained failure paths. Run unaffected
+checks when blocked. Distinguish fixture and skipped results from live evidence.
+Clean up only task-owned files and processes. Preserve ignored local state.
 
-Run focused checks during development; use `npm run check` for format, types and
-lint, `npm test` for Node/client/release tests, `npm run audit` for compatibility
-and presentation audits, and `npm run verify:rust` for Rust checks. Use existing
-Herdr fixtures to prove changes across the normalizer/Feed/WebSocket/TUI boundary;
-use Testing Library or Playwright for browser interaction changes. Verify that a
-selected test actually ran. Report commands, results and limitations honestly.
-Clean up only files and processes created by your task. Keep failure evidence
-deliberately and identify its path; never clear ignored local state wholesale.
-If verification is blocked, report the command and blocker, then run unaffected
-checks without treating skips or fixture runs as live-product evidence.
-
-`npm run verify:browser:install` installs browsers. `npm run verify` runs the full
-local product suite; it tests fallback assets before building the embedded client.
-Avoid concurrent builds/tests in the same checkout. Separate worktrees have
-separate browser ports (`HERDR_MISE_VISUAL_PORT` overrides the default).
-
-Every ready PR head gets native product verification and a trusted exact-head
-status. CI policy changes require an owner-authored same-repository PR. See
-`docs/local-verification.md`. Merge only when current-head required checks pass
-and the user has authorized merging. Release publication remains separate.
-
-Media maintenance is opt-in: `npm run media -- --help` and `npm run test:media`.
-See `docs/product-demo.md`; ordinary development does not need capture tools.
+Every ready PR needs native verification and trusted status on the current head.
+CI policy changes require an owner-authored same-repository PR. Merge only with
+passing required checks and user authorization. Publishing is separate.

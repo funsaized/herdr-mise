@@ -162,6 +162,7 @@ test("TUI storyboard generates contiguous captioned tape and transcripts", () =>
   assert.ok(lines.indexOf("Hide") < launch);
   assert.ok(launch < lines.indexOf("Show"));
   assert.match(lines[launch], /stty size > '\/capture\/grid\.txt';/);
+  assert.match(lines[launch], /env -u NO_COLOR /);
   assert.match(lines[launch], /HERDR_SOCKET_PATH='\/capture\/no-herdr\.sock'/);
   assert.match(lines[launch], /HERDR_MISE_DEMO_COUNT='6'/);
   assert.ok(

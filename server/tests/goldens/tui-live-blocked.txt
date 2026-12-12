@@ -1,23 +1,14 @@
 AREA 110x24
 TEXT 00 "MISE — LIVE                                                                                                   "
-STYLE 00 000..011 fg=Reset bg=Reset mod=BOLD skip=false
 TEXT 01 "Connected to Herdr · Workspace: All                                                                           "
-TEXT 02 "OBSERVED W 0 · B 1 · P 0 · U 0 · SHOWN 1/1 · HIDDEN 0 · OLDEST BLOCKED Cook blocked 2m 5s                     "
+TEXT 02 "1 blocked · Cook blocked · 2m 5s                                                                              "
 TEXT 03 "──────────────────────────────────────────────────────────────────────────────────────────────────────────────"
 TEXT 04 "┌Kitchen status · 1-1/1 · 1 blocked──────────────────────────────────────────────────────────────────────────┐"
 TEXT 05 "│   AGENT          KIND        PANE        WORKSPACE        STATE                 ELAPSED   TICKETS MISE     │"
-STYLE 05 001..109 fg=Reset bg=Reset mod=BOLD skip=false
 TEXT 06 "│ ! Cook blocked   Unavailable Unavailable customer-api     BLOCKED / AT THE PASS 2m 5s     7       1h 1m    │"
-STYLE 06 001..004 fg=Reset bg=Reset mod=BOLD skip=false
-STYLE 06 004..018 fg=Indexed(67) bg=Reset mod=BOLD skip=false
-STYLE 06 018..060 fg=Reset bg=Reset mod=BOLD skip=false
-STYLE 06 060..081 fg=Indexed(203) bg=Reset mod=BOLD skip=false
-STYLE 06 081..109 fg=Reset bg=Reset mod=BOLD skip=false
 TEXT 07 "└────────────────────────────────────────────────────────────────────────────────────────────────────────────┘"
-TEXT 08 "┌86 BOARD────────────────────────────────────────────────────────────────────────────────────────────────────┐"
-STYLE 08 000..110 fg=Rgb(233, 228, 208) bg=Rgb(36, 53, 41) mod=NONE skip=false
-TEXT 09 "└────────────────────────────────────────────────────────────────────────────────────────────────────────────┘"
-STYLE 09 000..110 fg=Rgb(233, 228, 208) bg=Rgb(36, 53, 41) mod=NONE skip=false
+TEXT 08 "                                                                                                              "
+TEXT 09 "                                                                                                              "
 TEXT 10 "                                                                                                              "
 TEXT 11 "                                                                                                              "
 TEXT 12 "                                                                                                              "
@@ -31,4 +22,11 @@ TEXT 19 "                                                                       
 TEXT 20 "                                                                                                              "
 TEXT 21 "                                                                                                              "
 TEXT 22 "                                                                                                              "
-TEXT 23 "q / Esc quit · b next blocked · w scope · a all · 86 0/64                                                     "
+TEXT 23 "q / Esc quit · b next blocked · ? help · 86 0/64 · f freezer · w scope · a all · R recap                      "
+STYLE 00 000..011 fg=Reset bg=Reset mod=BOLD diff=None
+STYLE 05 001..109 fg=Reset bg=Reset mod=BOLD diff=None
+STYLE 06 001..004 fg=Reset bg=Reset mod=BOLD diff=None
+STYLE 06 004..018 fg=Indexed(67) bg=Reset mod=BOLD diff=None
+STYLE 06 018..060 fg=Reset bg=Reset mod=BOLD diff=None
+STYLE 06 060..081 fg=Indexed(203) bg=Reset mod=BOLD diff=None
+STYLE 06 081..109 fg=Reset bg=Reset mod=BOLD diff=None

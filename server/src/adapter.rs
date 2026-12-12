@@ -1,16 +1,10 @@
 //! The only module containing Herdr protocol schema knowledge.
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{
-    collections::{HashMap, HashSet},
-    io,
-    path::Path,
-    sync::LazyLock,
-    time::Duration,
-};
+use std::{collections::BTreeMap, io, path::Path, sync::LazyLock, time::Duration};
 use time::{format_description::well_known::Rfc3339, UtcDateTime};
 use tokio::{
-    io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::UnixStream,
     time::timeout,
 };
@@ -21,6 +15,8 @@ use crate::protocol::{
 
 const MAX_TEXT_UTF16_UNITS: usize = 4096;
 const MAX_FEED_FRAME_UTF16_UNITS: usize = 4 * 1024 * 1024;
+// Reserve space for the snapshot envelope, including a later source diagnostic.
+const SNAPSHOT_OVERHEAD: usize = 512;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -60,7 +56,7 @@ pub enum AdapterError {
     #[error("malformed response: {0}")]
     Json(#[from] serde_json::Error),
     #[error("remote error: {0}")]
-    Remote(String),
+    Remote(&'static str),
     #[error("incompatible snapshot: {next_action}")]
     IncompatibleSnapshot {
         observed_protocol: u64,
@@ -86,53 +82,48 @@ impl AdapterError {
     }
 
     pub fn source_diagnostic(&self) -> Option<SourceDiagnostic> {
-        match self {
-            Self::Protocol(observed_protocol) => Some(SourceDiagnostic {
-                observed_protocol: *observed_protocol,
-                supported_protocols: supported_protocols(),
-                next_action: "upgrade or downgrade Herdr to a tested release, then retry"
-                    .to_owned(),
-            }),
+        let (observed, action) = match self {
+            Self::Protocol(version) => (
+                *version,
+                "upgrade or downgrade Herdr to a tested release, then retry",
+            ),
             Self::IncompatibleSnapshot {
                 observed_protocol,
                 next_action,
-            } => Some(SourceDiagnostic {
-                observed_protocol: *observed_protocol,
-                supported_protocols: supported_protocols(),
-                next_action: (*next_action).to_owned(),
-            }),
-            _ => None,
-        }
+            } => (*observed_protocol, *next_action),
+            _ => return None,
+        };
+        // An unsafe integer would make the browser reject the entire snapshot.
+        (observed < 1 << 53).then(|| SourceDiagnostic {
+            observed_protocol: observed,
+            supported_protocols: supported_protocols(),
+            next_action: action.to_owned(),
+        })
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Deserialize)]
 struct Workspace {
     workspace_id: String,
     #[serde(default)]
     label: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Deserialize)]
 struct RawAgent {
     terminal_id: String,
     pane_id: String,
     #[serde(default)]
     workspace_id: String,
-    #[serde(default)]
     agent: Option<String>,
-    #[serde(default)]
     display_agent: Option<String>,
-    #[serde(default)]
     name: Option<String>,
-    #[serde(default)]
     title: Option<String>,
     agent_status: RawStatus,
-    #[serde(default)]
     state_change_seq: Option<u64>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum RawStatus {
     Idle,
@@ -142,7 +133,7 @@ enum RawStatus {
     Unknown,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct RawSnapshot {
     version: String,
     protocol: u64,
@@ -152,14 +143,30 @@ struct RawSnapshot {
     layouts: Vec<Value>,
 }
 
-#[derive(Debug, Default)]
-pub struct Normalizer {
-    previous_ids: HashSet<String>,
-    entered_at: HashMap<String, (AgentState, bool, String, Option<u64>)>,
-    first_seen: HashMap<String, String>,
+#[derive(Debug)]
+struct Observation {
+    status: RawStatus,
+    sequence: Option<u64>,
+    entered_at: String,
+    first_seen: Option<UtcDateTime>,
 }
 
-#[derive(Debug)]
+impl Observation {
+    fn continues(&self, agent: &RawAgent) -> bool {
+        self.status == agent.agent_status
+            && !matches!(
+                (self.sequence, agent.state_change_seq),
+                (Some(before), Some(now)) if now > before
+            )
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct Normalizer {
+    terminals: BTreeMap<String, Observation>,
+}
+
+#[derive(Debug, Default)]
 pub struct NormalizedSnapshot {
     pub agents: Vec<AgentRecord>,
     pub ended_ids: Vec<String>,
@@ -169,17 +176,22 @@ pub struct NormalizedSnapshot {
 impl Normalizer {
     pub fn normalize_snapshot_value(
         &mut self,
-        value: Value,
+        mut value: Value,
         received_at: &str,
     ) -> Result<NormalizedSnapshot, AdapterError> {
-        let snapshot_value = value
-            .get("result")
-            .and_then(|v| v.get("snapshot"))
-            .cloned()
-            .or_else(|| value.get("snapshot").cloned())
-            .unwrap_or(value);
+        let snapshot_value = if let Some(snapshot) = value.pointer_mut("/result/snapshot") {
+            snapshot.take()
+        } else if let Some(snapshot) = value.get_mut("snapshot") {
+            snapshot.take()
+        } else {
+            value
+        };
         if let Some(protocol) = snapshot_value.get("protocol").and_then(Value::as_u64) {
-            if !supported_protocols().contains(&protocol) {
+            if !COMPATIBILITY
+                .supported
+                .iter()
+                .any(|pin| pin.protocol == protocol)
+            {
                 return Err(AdapterError::Protocol(protocol));
             }
         }
@@ -190,39 +202,33 @@ impl Normalizer {
         let _ = (&raw.tabs, &raw.layouts);
         if raw.workspaces.len() > 4096 {
             return Err(AdapterError::Remote(
-                "snapshot exceeds 4096 workspace limit".into(),
+                "snapshot exceeds 4096 workspace limit",
             ));
         }
-        let mut workspace_labels = HashMap::new();
-        let mut workspaces = Vec::new();
+        let mut labels = BTreeMap::new();
         for workspace in raw.workspaces {
             if workspace.workspace_id.is_empty() {
                 continue;
             }
             if workspace.workspace_id.len() > 4096 {
                 return Err(AdapterError::Remote(
-                    "workspace identity exceeds 4096 byte limit".into(),
+                    "workspace identity exceeds 4096 byte limit",
                 ));
             }
-            if workspace_labels.contains_key(&workspace.workspace_id) {
-                continue;
-            }
-            let label = truncate_utf16(workspace.label);
-            workspace_labels.insert(workspace.workspace_id.clone(), label.clone());
-            workspaces.push(WorkspaceRecord {
-                id: workspace.workspace_id,
-                label,
-            });
+            labels
+                .entry(workspace.workspace_id)
+                .or_insert_with(|| truncate_utf16(workspace.label));
         }
-        workspaces.sort_by(|a, b| a.id.cmp(&b.id));
-        let source = raw.agents;
-        if source.len() > 4096 {
-            return Err(AdapterError::Remote(
-                "snapshot exceeds 4096 agent limit".into(),
-            ));
+        if raw.agents.len() > 4096 {
+            return Err(AdapterError::Remote("snapshot exceeds 4096 agent limit"));
         }
-        let mut current = HashSet::with_capacity(source.len());
-        for agent in &source {
+        // Build the next roster independently. A malformed or oversized snapshot
+        // must not start a clock, advance a sequence or end an existing cook.
+        let now = UtcDateTime::parse(received_at, &Rfc3339).ok();
+        let mut budget = MAX_FEED_FRAME_UTF16_UNITS - SNAPSHOT_OVERHEAD;
+        let mut current = BTreeMap::new();
+        let mut agents = Vec::with_capacity(raw.agents.len());
+        for agent in raw.agents {
             if agent.terminal_id.trim().is_empty()
                 || agent.terminal_id.encode_utf16().count() > MAX_TEXT_UTF16_UNITS
                 || agent.pane_id.trim().is_empty()
@@ -235,24 +241,30 @@ impl Normalizer {
                         "ensure every agent has a valid terminal identity and pane locator, then retry",
                 });
             }
-            if !current.insert(agent.terminal_id.clone()) {
+            if agent.workspace_id.len() > 4096 {
+                return Err(AdapterError::Remote(
+                    "agent workspace identity exceeds 4096 byte limit",
+                ));
+            }
+            let prior = self.terminals.get(&agent.terminal_id);
+            let first_seen = prior.map_or(now, |old| old.first_seen);
+            let entered_at = prior
+                .filter(|old| old.continues(&agent))
+                .map_or(received_at, |old| old.entered_at.as_str());
+            let observation = Observation {
+                status: agent.agent_status,
+                sequence: agent.state_change_seq,
+                entered_at: entered_at.to_owned(),
+                first_seen,
+            };
+            let id = agent.terminal_id;
+            if current.insert(id.clone(), observation).is_some() {
                 return Err(AdapterError::IncompatibleSnapshot {
                     observed_protocol: raw.protocol,
                     next_action:
                         "ensure terminal identities are unique within the Herdr snapshot, then retry",
                 });
             }
-        }
-        let mut agents = Vec::with_capacity(source.len());
-        let mut entered_at = self.entered_at.clone();
-        let mut first_seen = self.first_seen.clone();
-        for agent in source {
-            if agent.workspace_id.len() > 4096 {
-                return Err(AdapterError::Remote(
-                    "agent workspace identity exceeds 4096 byte limit".into(),
-                ));
-            }
-            let id = agent.terminal_id.clone();
             let agent_kind = agent
                 .agent
                 .as_deref()
@@ -266,56 +278,23 @@ impl Normalizer {
                 RawStatus::Blocked => AgentState::Blocked,
                 RawStatus::Done => AgentState::Done,
             };
-            let stamp = match entered_at.get(&id) {
-                Some((old, known, stamp, previous_sequence))
-                    if old == &state && *known == state_known =>
-                {
-                    if matches!(
-                        (*previous_sequence, agent.state_change_seq),
-                        (Some(previous), Some(current)) if current > previous
-                    ) {
-                        received_at.to_owned()
-                    } else {
-                        stamp.clone()
-                    }
-                }
-                _ => received_at.to_owned(),
-            };
-            entered_at.insert(
-                id.clone(),
-                (
-                    state.clone(),
-                    state_known,
-                    stamp.clone(),
-                    agent.state_change_seq,
-                ),
-            );
             let name = truncate_utf16(
-                [
-                    agent.name,
-                    agent.display_agent,
-                    agent.agent.clone(),
-                    agent.title,
-                ]
-                .into_iter()
-                .flatten()
-                .find(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| format!("agent-{}", agent.pane_id)),
+                [agent.name, agent.display_agent, agent.agent, agent.title]
+                    .into_iter()
+                    .flatten()
+                    .find(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| format!("agent-{}", agent.pane_id)),
             );
-            let workspace_id = (!agent.workspace_id.is_empty() && agent.workspace_id.len() <= 4096)
-                .then(|| agent.workspace_id.clone());
-            let workspace = truncate_utf16(
-                workspace_labels
-                    .get(&agent.workspace_id)
-                    .filter(|s| !s.is_empty())
-                    .cloned()
-                    .unwrap_or(agent.workspace_id),
-            );
-            let started = first_seen
-                .entry(id.clone())
-                .or_insert_with(|| received_at.to_owned())
+            let workspace = labels
+                .get(&agent.workspace_id)
+                .filter(|label| !label.is_empty())
+                .unwrap_or(&agent.workspace_id)
                 .clone();
-            agents.push(AgentRecord {
+            let workspace_id = (!agent.workspace_id.is_empty()).then_some(agent.workspace_id);
+            let runtime_ms = first_seen.zip(now).map_or(0, |(start, end)| {
+                (end - start).whole_milliseconds().max(0) as u64
+            });
+            let record = AgentRecord {
                 state_known: Some(state_known),
                 accent_index: accent(&id),
                 id,
@@ -324,36 +303,30 @@ impl Normalizer {
                 name,
                 state,
                 progress: None,
-                state_entered_at: stamp,
+                state_entered_at: entered_at.to_owned(),
                 model: String::new(),
                 workspace,
                 workspace_id,
                 session: SessionStats {
                     tickets_available: Some(false),
-                    runtime_ms: mise_runtime_ms(&started, received_at),
+                    runtime_ms,
                     tickets: 0,
                 },
-            });
+            };
+            count_record(&mut budget, &record)?;
+            agents.push(record);
         }
         agents.sort_by(|a, b| a.id.cmp(&b.id));
-        let mut ended_ids: Vec<String> = self.previous_ids.difference(&current).cloned().collect();
-        ended_ids.sort();
-        for id in &ended_ids {
-            first_seen.remove(id);
-            entered_at.remove(id);
+        let mut workspaces = Vec::with_capacity(labels.len());
+        for (id, label) in labels {
+            let record = WorkspaceRecord { id, label };
+            count_record(&mut budget, &record)?;
+            workspaces.push(record);
         }
-        if serde_json::to_string(&(&agents, &workspaces))?
-            .encode_utf16()
-            .count()
-            > MAX_FEED_FRAME_UTF16_UNITS - 256
-        {
-            return Err(AdapterError::Remote(
-                "normalized snapshot exceeds browser frame limit".into(),
-            ));
-        }
-        self.first_seen = first_seen;
-        self.entered_at = entered_at;
-        self.previous_ids = current;
+        let ended_ids = std::mem::replace(&mut self.terminals, current)
+            .into_keys()
+            .filter(|id| !self.terminals.contains_key(id))
+            .collect();
         Ok(NormalizedSnapshot {
             agents,
             ended_ids,
@@ -362,7 +335,20 @@ impl Normalizer {
     }
 }
 
+// A shared workspace label can expand thousands of times. Count one escaped
+// record and a separator at a time, before constructing the rest of the roster.
+fn count_record(remaining: &mut usize, record: &impl serde::Serialize) -> Result<(), AdapterError> {
+    let size = serde_json::to_string(record)?.encode_utf16().count() + 1;
+    *remaining = remaining.checked_sub(size).ok_or(AdapterError::Remote(
+        "normalized snapshot exceeds browser frame limit",
+    ))?;
+    Ok(())
+}
+
 fn truncate_utf16(value: String) -> String {
+    if value.len() <= MAX_TEXT_UTF16_UNITS {
+        return value;
+    }
     let mut units = 0;
     value
         .chars()
@@ -373,144 +359,98 @@ fn truncate_utf16(value: String) -> String {
         .collect()
 }
 
-fn mise_runtime_ms(started_at: &str, received_at: &str) -> u64 {
-    let (Ok(start), Ok(end)) = (
-        UtcDateTime::parse(started_at, &Rfc3339),
-        UtcDateTime::parse(received_at, &Rfc3339),
-    ) else {
-        return 0;
-    };
-    (end - start).whole_milliseconds().max(0) as u64
-}
-
 fn accent(id: &str) -> u8 {
     use sha2::{Digest, Sha256};
     Sha256::digest(id.as_bytes())[0] % 12
 }
 
-#[derive(Debug, PartialEq)]
-pub enum AdapterEvent {
-    Status {
-        pane_id: String,
-        state: Option<AgentState>,
-    },
-    Exited {
-        pane_id: String,
-    },
-    Structural,
-}
-
-pub fn decode_event(value: Value) -> Result<AdapterEvent, AdapterError> {
-    let event = value
-        .get("event")
-        .and_then(Value::as_str)
-        .ok_or(AdapterError::MissingSnapshot)?;
-    let data = value.get("data").ok_or(AdapterError::MissingSnapshot)?;
-    let pane_id = || {
-        data.get("pane_id")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .ok_or(AdapterError::MissingSnapshot)
-    };
-    match event {
-        "pane_agent_status_changed" | "pane.agent_status_changed" => {
-            let state = match data.get("agent_status").and_then(Value::as_str) {
-                Some("idle") => Some(AgentState::Idle),
-                Some("working") => Some(AgentState::Working),
-                Some("blocked") => Some(AgentState::Blocked),
-                Some("done") => Some(AgentState::Done),
-                Some("unknown") => None,
-                _ => return Err(AdapterError::MissingSnapshot),
-            };
-            Ok(AdapterEvent::Status {
-                pane_id: pane_id()?,
-                state,
-            })
-        }
-        "pane_exited" | "pane_closed" | "pane.exited" | "pane.closed" => Ok(AdapterEvent::Exited {
-            pane_id: pane_id()?,
-        }),
-        _ => Ok(AdapterEvent::Structural),
-    }
-}
-
-pub async fn fetch_snapshot(path: &Path, bound: Duration) -> Result<Value, AdapterError> {
+// Read just the first reply. A subscription keeps the reader, including any
+// events that arrived in the same packet as its acknowledgement.
+async fn request(
+    path: &Path,
+    bound: Duration,
+    message: Value,
+) -> Result<(Value, BufReader<UnixStream>), AdapterError> {
     timeout(bound, async {
         let mut stream = UnixStream::connect(path).await?;
-        let request =
-            json!({"id":"herdr-mise-snapshot","method":"session.snapshot","params":{}}).to_string();
-        stream.write_all(request.as_bytes()).await?;
-        stream.write_all(b"\n").await?;
-        let value = read_frame(&mut BufReader::new(stream), &mut Vec::new()).await?;
-        if let Some(error) = value.get("error") {
-            return Err(AdapterError::Remote(error.to_string()));
+        let mut data = serde_json::to_vec(&message)?;
+        data.push(b'\n');
+        stream.write_all(&data).await?;
+        let mut reader = BufReader::new(stream);
+        let reply = read_frame(&mut reader).await?;
+        if reply.get("error").is_some() {
+            return Err(AdapterError::Remote("Herdr rejected the request"));
         }
-        Ok(value)
+        Ok((reply, reader))
     })
     .await
     .map_err(|_| AdapterError::Timeout)?
 }
 
-pub struct EventStream {
-    reader: BufReader<UnixStream>,
-    pending: Vec<u8>,
+pub async fn fetch_snapshot(path: &Path, bound: Duration) -> Result<Value, AdapterError> {
+    let message = json!({"id":"herdr-mise-snapshot","method":"session.snapshot","params":{}});
+    let (snapshot, _) = request(path, bound, message).await?;
+    Ok(snapshot)
 }
 
 const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
-// fill_buf is cancellation-safe; partial frames survive the event watchdog.
-async fn read_frame<R: AsyncBufRead + Unpin>(
-    reader: &mut R,
-    pending: &mut Vec<u8>,
-) -> Result<Value, AdapterError> {
-    loop {
-        let buffer = reader.fill_buf().await?;
-        if buffer.is_empty() {
-            return Err(AdapterError::MissingSnapshot);
-        }
-        let newline = buffer.iter().position(|byte| *byte == b'\n');
-        let count = newline.map_or(buffer.len(), |index| index + 1);
-        if pending.len() + count > MAX_FRAME_BYTES {
-            return Err(AdapterError::Remote(
-                "response exceeds 4 MiB frame limit".into(),
-            ));
-        }
-        pending.extend_from_slice(&buffer[..count]);
-        reader.consume(count);
-        if newline.is_some() {
-            let result = serde_json::from_slice(pending).map_err(AdapterError::from);
-            pending.clear();
-            return result;
-        }
+async fn read_frame(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<Value, AdapterError> {
+    let mut frame = Vec::new();
+    reader
+        .take(MAX_FRAME_BYTES as u64)
+        .read_until(b'\n', &mut frame)
+        .await?;
+    if frame.last() != Some(&b'\n') {
+        return Err(if frame.len() == MAX_FRAME_BYTES {
+            AdapterError::Remote("response exceeds 4 MiB frame limit")
+        } else {
+            AdapterError::MissingSnapshot
+        });
     }
+    Ok(serde_json::from_slice(&frame)?)
 }
+
+pub(crate) struct EventStream(BufReader<UnixStream>);
 
 impl EventStream {
-    pub async fn next(&mut self, bound: Duration) -> Result<Value, AdapterError> {
-        timeout(bound, read_frame(&mut self.reader, &mut self.pending))
-            .await
-            .map_err(|_| AdapterError::Timeout)?
+    // Socket events only request a refresh. They never change the roster.
+    pub(crate) async fn next(&mut self) -> Result<(), AdapterError> {
+        read_frame(&mut self.0).await.map(drop)
     }
 }
 
-pub async fn subscribe_events(path: &Path, bound: Duration) -> Result<EventStream, AdapterError> {
-    timeout(bound, async {
-        let mut stream = UnixStream::connect(path).await?;
-        let subscriptions = [
-            "workspace.created", "workspace.updated", "workspace.renamed", "workspace.closed",
-            "tab.created", "tab.closed", "tab.renamed", "pane.created", "pane.closed",
-            "pane.updated", "pane.moved", "pane.exited", "pane.agent_detected",
-            "layout.updated",
-        ].into_iter().map(|kind| json!({"type":kind})).collect::<Vec<_>>();
-        let request = json!({"id":"herdr-mise-events","method":"events.subscribe","params":{"subscriptions":subscriptions}}).to_string();
-        stream.write_all(request.as_bytes()).await?;
-        stream.write_all(b"\n").await?;
-        let mut reader = BufReader::new(stream);
-        let response = read_frame(&mut reader, &mut Vec::new()).await?;
-        if let Some(error) = response.get("error") { return Err(AdapterError::Remote(error.to_string())); }
-        if response.pointer("/result/type").and_then(Value::as_str) != Some("subscription_started") { return Err(AdapterError::MissingSnapshot); }
-        Ok(EventStream { reader, pending: Vec::new() })
-    }).await.map_err(|_| AdapterError::Timeout)?
+pub(crate) async fn subscribe_events(
+    path: &Path,
+    bound: Duration,
+) -> Result<EventStream, AdapterError> {
+    let subscriptions = [
+        "workspace.created",
+        "workspace.updated",
+        "workspace.renamed",
+        "workspace.closed",
+        "tab.created",
+        "tab.closed",
+        "tab.renamed",
+        "pane.created",
+        "pane.closed",
+        "pane.updated",
+        "pane.moved",
+        "pane.exited",
+        "pane.agent_detected",
+        "layout.updated",
+    ]
+    .map(|kind| json!({"type":kind}));
+    let message = json!({
+        "id": "herdr-mise-events",
+        "method": "events.subscribe",
+        "params": {"subscriptions": subscriptions},
+    });
+    let (reply, reader) = request(path, bound, message).await?;
+    if reply.pointer("/result/type").and_then(Value::as_str) != Some("subscription_started") {
+        return Err(AdapterError::MissingSnapshot);
+    }
+    Ok(EventStream(reader))
 }
 
 #[cfg(test)]
@@ -520,21 +460,25 @@ mod tests {
     #[tokio::test]
     async fn bounded_frames_reject_oversize_and_keep_following_frame() {
         let mut reader = BufReader::new(&b"{\"one\":1}\n{\"two\":2}\n"[..]);
-        let mut pending = Vec::new();
-        assert_eq!(
-            read_frame(&mut reader, &mut pending).await.unwrap()["one"],
-            1
-        );
-        assert_eq!(
-            read_frame(&mut reader, &mut pending).await.unwrap()["two"],
-            2
-        );
-        let oversized = vec![b'x'; MAX_FRAME_BYTES + 1];
+        assert_eq!(read_frame(&mut reader).await.unwrap()["one"], 1);
+        assert_eq!(read_frame(&mut reader).await.unwrap()["two"], 2);
+        let mut limit = vec![b' '; MAX_FRAME_BYTES];
+        limit[..2].copy_from_slice(b"{}");
+        limit[MAX_FRAME_BYTES - 1] = b'\n';
+        let mut exact = BufReader::with_capacity(1023, limit.as_slice());
+        assert_eq!(read_frame(&mut exact).await.unwrap(), json!({}));
+        let mut truncated = &b"{\"ok\":true}"[..];
         assert!(matches!(
-            read_frame(&mut BufReader::new(oversized.as_slice()), &mut pending).await,
+            read_frame(&mut truncated).await,
+            Err(AdapterError::MissingSnapshot)
+        ));
+        let oversized = vec![b'x'; MAX_FRAME_BYTES + 1];
+        let mut reader = oversized.as_slice();
+        assert!(matches!(
+            read_frame(&mut reader).await,
             Err(AdapterError::Remote(_))
         ));
-        assert!(pending.len() <= MAX_FRAME_BYTES);
+        assert_eq!(reader.len(), 1, "must stop at the frame limit");
     }
 
     #[test]
@@ -548,12 +492,11 @@ mod tests {
         normalizer
             .normalize_snapshot_value(empty, "2026-07-31T00:00:01Z")
             .unwrap();
-        assert!(normalizer.entered_at.is_empty());
-        assert!(normalizer.first_seen.is_empty());
         let again = normalizer
             .normalize_snapshot_value(raw("working"), "2026-07-31T00:01:00Z")
             .unwrap();
         assert_eq!(again.agents[0].state_entered_at, "2026-07-31T00:01:00Z");
+        assert_eq!(again.agents[0].session.runtime_ms, 0);
     }
 
     #[test]
@@ -614,7 +557,7 @@ mod tests {
             .normalize_snapshot_value(absent_release, "t10")
             .unwrap();
         assert_eq!(released.ended_ids, vec!["fictional-terminal-20"]);
-        assert!(!normalizer.entered_at.contains_key("fictional-terminal-20"));
+        assert_eq!(stamp(&mut normalizer, baseline, "t11"), "t11");
     }
     fn raw(status: &str) -> Value {
         json!({"version":"0.7.5","protocol":17,"workspaces":[{"workspace_id":"ws-1","label":"demo"}],"tabs":[],"panes":[],"layouts":[],"agents":[{"terminal_id":"t-1","pane_id":"p-1","workspace_id":"ws-1","agent":"codex","agent_status":status,"agent_session":null}]})
@@ -690,10 +633,10 @@ mod tests {
                 .collect(),
         );
         assert!(matches!(
-            Normalizer::default()
-                .normalize_snapshot_value(amplified, "2026-07-31T00:00:00Z"),
-            Err(AdapterError::Remote(message))
-                if message == "normalized snapshot exceeds browser frame limit"
+            Normalizer::default().normalize_snapshot_value(amplified, "2026-07-31T00:00:00Z"),
+            Err(AdapterError::Remote(
+                "normalized snapshot exceeds browser frame limit"
+            ))
         ));
 
         let mut workspace_heavy: Value =
@@ -706,10 +649,10 @@ mod tests {
             }))
             .collect::<Vec<_>>());
         assert!(matches!(
-            Normalizer::default()
-                .normalize_snapshot_value(workspace_heavy, "2026-07-31T00:00:00Z"),
-            Err(AdapterError::Remote(message))
-                if message == "normalized snapshot exceeds browser frame limit"
+            Normalizer::default().normalize_snapshot_value(workspace_heavy, "2026-07-31T00:00:00Z"),
+            Err(AdapterError::Remote(
+                "normalized snapshot exceeds browser frame limit"
+            ))
         ));
     }
     #[test]
@@ -749,13 +692,13 @@ mod tests {
 
     #[test]
     fn simultaneous_disappearances_are_ordered_by_id() {
-        let mut n = Normalizer {
-            previous_ids: ["z", "a", "m"].into_iter().map(String::from).collect(),
-            ..Default::default()
-        };
-        let out = n
-            .normalize_snapshot_value(json!({"version":"0.7.5","protocol":17,"workspaces":[],"tabs":[],"panes":[],"layouts":[],"agents":[]}), "b")
-            .unwrap();
+        let mut n = Normalizer::default();
+        let mut snapshot = raw("working");
+        snapshot["agents"] = json!(["z", "a", "m"]
+            .map(|id| { json!({"terminal_id": id, "pane_id": id, "agent_status": "working"}) }));
+        n.normalize_snapshot_value(snapshot.clone(), "a").unwrap();
+        snapshot["agents"] = json!([]);
+        let out = n.normalize_snapshot_value(snapshot, "b").unwrap();
         assert_eq!(out.ended_ids, ["a", "m", "z"]);
     }
 
@@ -795,11 +738,6 @@ mod tests {
         normalizer
             .normalize_snapshot_value(raw("working"), "2026-07-31T00:00:00Z")
             .unwrap();
-        let before = (
-            normalizer.previous_ids.clone(),
-            normalizer.entered_at.clone(),
-            normalizer.first_seen.clone(),
-        );
         for (invalid, expected) in [
             (
                 json!({"version":"0.7.5","protocol":17,"workspaces":[],"tabs":[],"panes":[],"layouts":[],"agents":[{"terminal_id":"","pane_id":"p","agent_status":"idle"}]}),
@@ -817,10 +755,23 @@ mod tests {
             assert!(error
                 .source_diagnostic()
                 .is_some_and(|diagnostic| diagnostic.next_action.contains(expected)));
-            assert_eq!(normalizer.previous_ids, before.0);
-            assert_eq!(normalizer.entered_at, before.1);
-            assert_eq!(normalizer.first_seen, before.2);
         }
+        // This invalid workspace follows a valid state change and a new cook.
+        // Nothing in a rejected response may alter a later arrival or departure.
+        let mut late_failure = raw("blocked");
+        late_failure["agents"].as_array_mut().unwrap().extend([
+            json!({"terminal_id":"new","pane_id":"p-2","agent_status":"idle"}),
+            json!({"terminal_id":"bad","pane_id":"p-3","agent_status":"working","workspace_id":"x".repeat(4097)}),
+        ]);
+        assert!(normalizer
+            .normalize_snapshot_value(late_failure, "later")
+            .is_err());
+        let next = normalizer
+            .normalize_snapshot_value(raw("working"), "2026-07-31T00:00:02Z")
+            .unwrap();
+        assert!(next.ended_ids.is_empty());
+        assert_eq!(next.agents[0].state_entered_at, "2026-07-31T00:00:00Z");
+        assert_eq!(next.agents[0].session.runtime_ms, 2_000);
     }
 
     #[test]
@@ -842,7 +793,34 @@ mod tests {
     }
 
     #[test]
+    fn a_full_roster_still_has_room_for_a_source_error() {
+        use crate::protocol::{AgentStateEvent, AppMode, PROTOCOL_VERSION};
+        let mut invalid = raw("working");
+        invalid["agents"][0]["terminal_id"] = json!("");
+        let error = Normalizer::default()
+            .normalize_snapshot_value(invalid, "now")
+            .unwrap_err();
+        for error in [error, AdapterError::Protocol(9_007_199_254_740_991)] {
+            let envelope = AgentStateEvent::Snapshot {
+                version: PROTOCOL_VERSION,
+                mode: AppMode::Live,
+                source_status: error.source_status(),
+                source_diagnostic: error.source_diagnostic(),
+                agents: vec![],
+                workspaces: Some(vec![]),
+            };
+            let size = serde_json::to_string(&envelope)
+                .unwrap()
+                .encode_utf16()
+                .count();
+            assert!(size <= SNAPSHOT_OVERHEAD, "{size} UTF-16 units needed");
+        }
+    }
+
+    #[test]
     fn unsupported_diagnostic_is_actionable_and_malformed_remains_distinct() {
+        // Keep the status without sending an integer the browser cannot represent.
+        assert_eq!(AdapterError::Protocol(u64::MAX).source_diagnostic(), None);
         let unsupported = AdapterError::Protocol(99);
         let diagnostic = unsupported.source_diagnostic().expect("diagnostic");
         assert_eq!(diagnostic.observed_protocol, 99);
@@ -1016,39 +994,11 @@ mod tests {
         assert!(normalized.ended_ids.is_empty());
     }
 
-    #[test]
-    fn decodes_sanitized_events() {
-        let blocked =
-            serde_json::from_str(include_str!("../tests/fixtures/event-status-blocked.json"))
-                .unwrap();
-        assert_eq!(
-            decode_event(blocked).unwrap(),
-            AdapterEvent::Status {
-                pane_id: "p-1".into(),
-                state: Some(AgentState::Blocked)
-            }
-        );
-        let exited =
-            serde_json::from_str(include_str!("../tests/fixtures/event-pane-exited.json")).unwrap();
-        assert_eq!(
-            decode_event(exited).unwrap(),
-            AdapterEvent::Exited {
-                pane_id: "p-1".into()
-            }
-        );
-    }
-
     #[tokio::test]
     async fn newline_transport_reads_stub_snapshot() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("stub.sock");
-        let listener = match UnixListener::bind(&path) {
-            Ok(listener) => listener,
-            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                panic!("required socket integration unavailable: {error}")
-            }
-            Err(error) => panic!("bind stub socket: {error}"),
-        };
+        let listener = UnixListener::bind(&path).expect("required socket integration unavailable");
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut request = String::new();
@@ -1116,16 +1066,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rpc_errors_never_include_the_remote_message() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("errors.sock");
+        let listener = UnixListener::bind(&path).expect("required socket integration unavailable");
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                stream.read_line(&mut String::new()).await.unwrap();
+                stream
+                    .get_mut()
+                    .write_all(b"{\"error\":\"fictional-private-detail\"}\n")
+                    .await
+                    .unwrap();
+            }
+        });
+        let bound = Duration::from_secs(1);
+        let snapshot = fetch_snapshot(&path, bound).await.unwrap_err();
+        let Err(events) = subscribe_events(&path, bound).await else {
+            panic!("subscription should fail")
+        };
+        server.await.unwrap();
+        for error in [snapshot, events] {
+            assert_eq!(error.source_status(), SourceStatus::IncompatibleResponse);
+            assert!(!error.to_string().contains("fictional-private-detail"));
+        }
+    }
+
+    #[tokio::test]
     async fn response_timeout_is_bounded() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("silent.sock");
-        let listener = match UnixListener::bind(&path) {
-            Ok(listener) => listener,
-            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                panic!("required socket integration unavailable: {error}")
-            }
-            Err(error) => panic!("bind stub socket: {error}"),
-        };
+        let listener = UnixListener::bind(&path).expect("required socket integration unavailable");
         let server = tokio::spawn(async move {
             let _connection = listener.accept().await.unwrap();
             tokio::time::sleep(Duration::from_secs(2)).await;
@@ -1143,13 +1116,7 @@ mod tests {
     async fn subscription_requests_only_unfiltered_structural_events() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("events.sock");
-        let listener = match UnixListener::bind(&path) {
-            Ok(listener) => listener,
-            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                panic!("required socket integration unavailable: {error}")
-            }
-            Err(error) => panic!("bind stub socket: {error}"),
-        };
+        let listener = UnixListener::bind(&path).expect("required socket integration unavailable");
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut stream = BufReader::new(stream);
@@ -1164,17 +1131,19 @@ mod tests {
             stream.get_mut().write_all(b"{\"id\":\"herdr-mise-events\",\"result\":{\"type\":\"subscription_started\"}}\n").await.unwrap();
             stream
                 .get_mut()
-                .write_all(b"{\"event\":\"pane.updated\",\"data\":{\"pane_id\":\"p-1\"}}\n")
+                .write_all(b"{\"event\":\"pane.updated\",\"data\":{\"pane_id\":\"p-1\"}}\n{\"event\":\"pane.moved\",\"data\":{\"pane_id\":\"p-1\"}}\n")
                 .await
                 .unwrap();
         });
         let mut events = subscribe_events(&path, Duration::from_secs(1))
             .await
             .unwrap();
-        assert_eq!(
-            decode_event(events.next(Duration::from_secs(1)).await.unwrap()).unwrap(),
-            AdapterEvent::Structural
-        );
+        for _ in 0..2 {
+            timeout(Duration::from_secs(1), events.next())
+                .await
+                .unwrap()
+                .unwrap();
+        }
         server.await.unwrap();
     }
 }

@@ -3,53 +3,48 @@ use time::{format_description::well_known::Rfc3339, UtcDateTime};
 
 use crate::protocol::{
     AgentRecord, AgentState, AgentStateEvent, AppMode, DeltaOperation, SourceStatus,
-    WorkspaceRecord,
 };
 
 pub const RECAP_CAP: usize = 4096;
 
 #[derive(Debug, Default)]
 pub struct ServiceRecap {
-    closed: VecDeque<Closed>,
-    current: HashMap<String, Current>,
+    // None marks an observation gap, not a synthetic agent.
+    closed: VecDeque<Option<Observation>>,
+    current: HashMap<String, Observation>,
     anchor_ms: Option<i64>,
     mode: Option<AppMode>,
     truncated: bool,
 }
 
-#[derive(Debug, Clone)]
-struct Current {
-    agent_name: String,
+// One state in one workspace. A gap pauses the clock. A move starts a
+// new local clock and carries the observed wait into the next workspace.
+#[derive(Debug)]
+struct Observation {
+    id: String,
+    name: String,
+    workspace: RecapWorkspace,
     state: AgentState,
     entered_at: String,
-    workspace_id: Option<String>,
-    workspace_label: String,
-    start_ms: Option<i64>,
-    wait_start_ms: Option<i64>,
-    wait_accumulated_ms: u64,
-    scoped_wait_accumulated_ms: u64,
-    occurrence: bool,
-    partial: bool,
+    started_at: i64,
+    since: Option<i64>,
+    observed_ms: u64,
+    prior_ms: u64,
+    continued: bool,
+    moved: bool,
     interrupted: bool,
+    partial: bool,
 }
 
-#[derive(Debug)]
-struct Closed {
-    agent_name: String,
-    workspace_id: Option<String>,
-    workspace_label: String,
-    state: Option<AgentState>,
-    start_ms: Option<i64>,
-    duration_ms: u64,
-    scoped_wait_ms: Option<u64>,
-    global_wait_ms: Option<u64>,
-    occurrence: bool,
-    ended: bool,
-    agent_id: String,
-    entered_at: String,
-    gap: bool,
-    partial: bool,
-    interrupted: bool,
+impl Observation {
+    fn duration(&self, at: i64) -> u64 {
+        self.observed_ms
+            .saturating_add(self.since.map_or(0, |start| elapsed(start, at)))
+    }
+    fn pause(&mut self, at: i64) {
+        self.observed_ms = self.duration(at);
+        self.since = None;
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,63 +101,31 @@ impl Accumulator {
         }
     }
 
-    fn closed(&mut self, entry: &Closed, scoped: bool) {
-        self.summary.partial |= entry.interrupted || (scoped && entry.partial);
-        self.summary.interrupted |= entry.interrupted;
-        self.add_start(entry.start_ms);
-        if let Some(state) = &entry.state {
-            add_duration(&mut self.summary, state, entry.duration_ms);
-            if entry.occurrence && *state == AgentState::Blocked {
-                self.summary.blocked_occurrences += 1;
-            }
-            if entry.occurrence && *state == AgentState::Done {
-                self.summary.plated_count += 1;
-            }
-        }
-        let wait = if scoped {
-            entry.scoped_wait_ms
-        } else {
-            entry.global_wait_ms
-        };
-        if let Some(wait) = wait {
-            self.add_wait(wait, &entry.agent_id, &entry.agent_name);
-        }
-        if entry.ended {
-            self.summary.ended_count += 1;
-        }
-    }
-
-    fn current(&mut self, id: &str, current: &Current, scoped: bool, now_ms: i64) {
+    fn add(&mut self, item: &Observation, scoped: bool, now_ms: i64) {
         self.summary.partial |=
-            current.start_ms.is_some() || current.interrupted || (scoped && current.partial);
-        self.summary.interrupted |= current.interrupted;
-        self.add_start(current.start_ms);
-        if let Some(start) = current.start_ms {
-            add_duration(&mut self.summary, &current.state, elapsed(start, now_ms));
+            item.since.is_some() || item.partial || (scoped && (item.continued || item.moved));
+        self.summary.interrupted |= item.interrupted;
+        if item.state == AgentState::Ended {
+            self.summary.ended_count += 1;
+            return;
         }
-        if current.occurrence {
-            match current.state {
-                AgentState::Blocked => self.summary.blocked_occurrences += 1,
-                AgentState::Done => self.summary.plated_count += 1,
-                _ => {}
-            }
-        }
-        if current.state == AgentState::Blocked {
-            if scoped {
-                if current.start_ms.is_some() || current.scoped_wait_accumulated_ms > 0 {
-                    let wait = current
-                        .scoped_wait_accumulated_ms
-                        .saturating_add(current.start_ms.map_or(0, |start| elapsed(start, now_ms)));
-                    self.add_wait(wait, id, &current.agent_name);
+        self.add_start(Some(item.started_at));
+        let duration = item.duration(now_ms);
+        add_duration(&mut self.summary, &item.state, duration);
+        match item.state {
+            AgentState::Blocked => {
+                self.summary.blocked_occurrences += usize::from(!item.continued);
+                if scoped || !item.moved {
+                    let wait = if scoped {
+                        duration
+                    } else {
+                        duration.saturating_add(item.prior_ms)
+                    };
+                    self.add_wait(wait, &item.id, &item.name);
                 }
-            } else if current.wait_start_ms.is_some() || current.wait_accumulated_ms > 0 {
-                let wait = current.wait_accumulated_ms.saturating_add(
-                    current
-                        .wait_start_ms
-                        .map_or(0, |start| elapsed(start, now_ms)),
-                );
-                self.add_wait(wait, id, &current.agent_name);
             }
+            AgentState::Done if !item.continued => self.summary.plated_count += 1,
+            AgentState::Done | AgentState::Idle | AgentState::Working | AgentState::Ended => {}
         }
     }
 
@@ -193,254 +156,125 @@ fn same_generation(previous: &str, incoming: &str) -> bool {
 }
 
 impl ServiceRecap {
-    fn push(&mut self, closed: Closed) {
+    fn push(&mut self, item: Option<Observation>) {
         if self.closed.len() == RECAP_CAP {
             self.closed.pop_front();
             self.truncated = true;
         }
-        self.closed.push_back(closed);
+        self.closed.push_back(item);
     }
 
-    fn close(&mut self, id: &str, now_ms: i64, finish_wait: bool, moved: bool, gap: bool) {
-        if let Some(current) = self.current.remove(id) {
-            let blocked = current.state == AgentState::Blocked;
-            let duration_ms = current
-                .start_ms
-                .map(|start| elapsed(start, now_ms))
-                .unwrap_or(0);
-            self.push(Closed {
-                agent_name: current.agent_name,
-                workspace_id: current.workspace_id,
-                workspace_label: current.workspace_label,
-                state: Some(current.state),
-                start_ms: current.start_ms,
-                duration_ms,
-                scoped_wait_ms: ((finish_wait || moved)
-                    && blocked
-                    && (current.start_ms.is_some() || current.scoped_wait_accumulated_ms > 0))
-                    .then_some(
-                        current
-                            .scoped_wait_accumulated_ms
-                            .saturating_add(duration_ms),
-                    ),
-                global_wait_ms: if finish_wait
-                    && blocked
-                    && (current.wait_start_ms.is_some() || current.wait_accumulated_ms > 0)
-                {
-                    Some(
-                        current.wait_accumulated_ms.saturating_add(
-                            current
-                                .wait_start_ms
-                                .map_or(0, |start| elapsed(start, now_ms)),
-                        ),
-                    )
-                } else {
-                    None
-                },
-                occurrence: current.occurrence,
-                ended: false,
-                agent_id: id.to_owned(),
-                entered_at: current.entered_at,
-                gap: false,
-                partial: current.partial || moved,
-                interrupted: current.interrupted || gap,
-            });
+    fn close(&mut self, id: &str, at: i64) {
+        if let Some(mut item) = self.current.remove(id) {
+            item.pause(at);
+            self.push(Some(item));
         }
     }
 
-    fn record(&mut self, agent: &AgentRecord, now_ms: i64, catalog: &[WorkspaceRecord]) {
+    fn record(&mut self, agent: &AgentRecord, at: i64, catalog: &HashMap<&str, &str>) {
         let id = &agent.id;
-        if agent.state == AgentState::Ended {
-            let active = self.current.contains_key(id);
-            let workspace_label = self
-                .current
-                .get(id)
-                .filter(|c| c.workspace_id == agent.workspace_id)
-                .map_or_else(|| label(agent, catalog), |c| c.workspace_label.clone());
-            self.close(id, now_ms, true, false, false);
-            // A replayed terminal record must not count as another outcome.
-            if !active
-                && self.closed.iter().any(|entry| {
-                    entry.ended
-                        && entry.agent_id == *id
-                        && entry.entered_at == agent.state_entered_at
+        if agent.state != AgentState::Ended && agent.state_known == Some(false) {
+            if let Some(old) = self.current.get_mut(id) {
+                old.partial = true;
+            }
+            self.close(id, at);
+            return;
+        }
+
+        let mut previous = self.current.get_mut(id);
+        let same = previous.as_ref().is_some_and(|old| {
+            old.state == agent.state && same_generation(&old.entered_at, &agent.state_entered_at)
+        });
+        let label = agent.workspace_id.as_deref().and_then(|workspace| {
+            catalog
+                .get(workspace)
+                .copied()
+                .or_else(|| (!agent.workspace.is_empty()).then_some(agent.workspace.as_str()))
+        });
+        if let Some(old) = previous.as_mut() {
+            if same && old.workspace.id == agent.workspace_id {
+                old.name.clone_from(&agent.name);
+                old.since.get_or_insert(at);
+                if let Some(label) = label {
+                    old.workspace.label = label.to_owned();
+                }
+                return;
+            }
+        } else if agent.state == AgentState::Ended
+            && self.closed.iter().flatten().any(|event| {
+                event.state == AgentState::Ended
+                    && event.id == *id
+                    && event.entered_at == agent.state_entered_at
+            })
+        {
+            return;
+        }
+        let workspace = RecapWorkspace {
+            id: agent.workspace_id.clone(),
+            label: label
+                .or_else(|| {
+                    previous
+                        .filter(|old| old.workspace.id == agent.workspace_id)
+                        .map(|old| old.workspace.label.as_str())
                 })
-            {
-                return;
+                .or(agent.workspace_id.as_deref())
+                .unwrap_or("Missing workspace")
+                .to_owned(),
+        };
+        let mut item = Observation {
+            id: id.clone(),
+            name: agent.name.clone(),
+            state: agent.state.clone(),
+            workspace,
+            entered_at: agent.state_entered_at.clone(),
+            started_at: at,
+            since: (agent.state != AgentState::Ended).then_some(at),
+            observed_ms: 0,
+            prior_ms: 0,
+            continued: same,
+            moved: false,
+            partial: false,
+            interrupted: false,
+        };
+        if let Some(mut old) = self.current.remove(id) {
+            old.pause(at);
+            if same {
+                old.moved = true;
+                item.prior_ms = old.prior_ms.saturating_add(old.observed_ms);
+                item.partial = old.partial;
+                item.interrupted = old.interrupted;
             }
-            self.push(Closed {
-                agent_name: agent.name.clone(),
-                workspace_id: agent.workspace_id.clone(),
-                workspace_label,
-                state: None,
-                start_ms: None,
-                duration_ms: 0,
-                scoped_wait_ms: None,
-                global_wait_ms: None,
-                occurrence: false,
-                ended: true,
-                agent_id: id.clone(),
-                entered_at: agent.state_entered_at.clone(),
-                gap: false,
-                partial: false,
-                interrupted: false,
-            });
+            self.push(Some(old));
+        }
+        if agent.state == AgentState::Ended {
+            self.push(Some(item));
             return;
         }
-        if agent.state_known == Some(false) {
-            self.close(id, now_ms, false, false, false);
-            return;
-        }
-        if let Some(current) = self.current.get_mut(id) {
-            if current.state == agent.state
-                && same_generation(&current.entered_at, &agent.state_entered_at)
-                && current.workspace_id == agent.workspace_id
-            {
-                current.agent_name = agent.name.clone();
-                if current.start_ms.is_none() {
-                    current.start_ms = Some(now_ms);
-                    current.wait_start_ms =
-                        (current.state == AgentState::Blocked).then_some(now_ms);
-                    current.partial = true;
-                }
-                if let Some(label) = catalog
-                    .iter()
-                    .find(|w| Some(w.id.as_str()) == agent.workspace_id.as_deref())
-                {
-                    current.workspace_label = label.label.clone();
-                }
-                return;
-            }
-        }
-        let moved = self
-            .current
-            .get(id)
-            .is_some_and(|current| current.workspace_id != agent.workspace_id);
-        let same_occurrence = self.current.get(id).is_some_and(|current| {
-            current.state == agent.state
-                && same_generation(&current.entered_at, &agent.state_entered_at)
-        });
-        let workspace_label = if catalog.is_empty() {
-            self.current
-                .get(id)
-                .filter(|c| c.workspace_id == agent.workspace_id)
-                .map_or_else(|| label(agent, catalog), |c| c.workspace_label.clone())
-        } else {
-            label(agent, catalog)
-        };
-        let wait_start_ms = self.current.get(id).and_then(|current| {
-            (current.state == AgentState::Blocked
-                && agent.state == AgentState::Blocked
-                && same_generation(&current.entered_at, &agent.state_entered_at))
-            .then_some(current.wait_start_ms)
-            .flatten()
-        });
-        let continuing_wait = same_occurrence && agent.state == AgentState::Blocked;
-        let wait_accumulated_ms = if continuing_wait {
-            self.current
-                .get(id)
-                .map_or(0, |current| current.wait_accumulated_ms)
-        } else {
-            0
-        };
-        let scoped_wait_accumulated_ms = if continuing_wait && !moved {
-            self.current
-                .get(id)
-                .map_or(0, |current| current.scoped_wait_accumulated_ms)
-        } else {
-            0
-        };
-        let partial = (moved || self.current.get(id).is_some_and(|current| current.partial))
-            && same_occurrence;
-        let interrupted = self
-            .current
-            .get(id)
-            .is_some_and(|current| current.interrupted)
-            && same_occurrence;
-        self.close(id, now_ms, !continuing_wait, moved, false);
         if self.current.len() == RECAP_CAP {
-            // Keep the newest observed agents; an evicted agent's open duration is unknown.
             if let Some(oldest) = self
                 .current
-                .iter()
-                .min_by_key(|(_, c)| c.start_ms)
-                .map(|(id, _)| id.clone())
+                .values()
+                .min_by_key(|entry| entry.started_at)
+                .map(|entry| entry.id.clone())
             {
                 self.current.remove(&oldest);
                 self.truncated = true;
             }
         }
-        self.current.insert(
-            id.clone(),
-            Current {
-                agent_name: agent.name.clone(),
-                state: agent.state.clone(),
-                entered_at: agent.state_entered_at.clone(),
-                workspace_id: agent.workspace_id.clone(),
-                workspace_label,
-                start_ms: Some(now_ms),
-                wait_start_ms: if agent.state == AgentState::Blocked {
-                    Some(wait_start_ms.unwrap_or(now_ms))
-                } else {
-                    None
-                },
-                wait_accumulated_ms,
-                scoped_wait_accumulated_ms,
-                occurrence: !same_occurrence,
-                partial,
-                interrupted,
-            },
-        );
+        self.current.insert(id.clone(), item);
     }
 
-    /// Discard unobserved time, including the interval since the last healthy receipt.
     pub fn gap_at(&mut self, _now_ms: i64) {
-        let end = self.anchor_ms.take();
-        if let Some(end) = end {
-            for id in self.current.keys().cloned().collect::<Vec<_>>() {
-                let saved = self.current.get(&id).cloned();
-                self.close(&id, end, false, false, true);
-                if let Some(mut saved) = saved {
-                    if let Some(start) = saved.wait_start_ms {
-                        saved.wait_accumulated_ms = saved
-                            .wait_accumulated_ms
-                            .saturating_add(elapsed(start, end));
-                    }
-                    if saved.state == AgentState::Blocked {
-                        if let Some(start) = saved.start_ms {
-                            saved.scoped_wait_accumulated_ms = saved
-                                .scoped_wait_accumulated_ms
-                                .saturating_add(elapsed(start, end));
-                        }
-                    }
-                    saved.start_ms = None;
-                    saved.wait_start_ms = None;
-                    saved.occurrence = false;
-                    saved.partial = true;
-                    saved.interrupted = true;
-                    self.current.insert(id, saved);
-                }
+        if let Some(end) = self.anchor_ms.take() {
+            for item in self.current.values_mut() {
+                item.pause(end);
+                item.partial = true;
+                item.interrupted = true;
             }
+        } else if self.closed.back().is_some_and(Option::is_none) {
+            return;
         }
-        if !self.closed.back().is_some_and(|entry| entry.gap) {
-            self.push(Closed {
-                agent_name: String::new(),
-                workspace_id: None,
-                workspace_label: String::new(),
-                state: None,
-                start_ms: None,
-                duration_ms: 0,
-                scoped_wait_ms: None,
-                global_wait_ms: None,
-                occurrence: false,
-                ended: false,
-                agent_id: String::new(),
-                entered_at: String::new(),
-                gap: true,
-                partial: true,
-                interrupted: true,
-            });
-        }
+        self.push(None);
     }
 
     pub fn apply_at(&mut self, event: &AgentStateEvent, now_ms: i64) {
@@ -468,19 +302,20 @@ impl ServiceRecap {
                     .cloned()
                     .collect::<Vec<_>>()
                 {
-                    self.close(&id, now_ms, true, false, false);
+                    self.close(&id, now_ms);
                 }
+                let catalog = workspaces
+                    .iter()
+                    .flatten()
+                    .map(|w| (w.id.as_str(), w.label.as_str()))
+                    .collect();
                 for agent in agents {
-                    self.record(agent, now_ms, workspaces.as_deref().unwrap_or(&[]));
+                    self.record(agent, now_ms, &catalog);
                 }
                 self.anchor_ms = Some(now_ms);
             }
             AgentStateEvent::Delta {
-                mode,
-                operation,
-                agent,
-                agent_id,
-                ..
+                mode, operation, ..
             } => {
                 if self.mode.as_ref() != Some(mode) {
                     *self = Self::default();
@@ -491,16 +326,8 @@ impl ServiceRecap {
                     return;
                 }
                 match operation {
-                    DeltaOperation::Upsert => {
-                        if let Some(agent) = agent {
-                            self.record(agent, now_ms, &[]);
-                        }
-                    }
-                    DeltaOperation::Remove => {
-                        if let Some(id) = agent_id {
-                            self.close(id, now_ms, true, false, false);
-                        }
-                    }
+                    DeltaOperation::Upsert { agent } => self.record(agent, now_ms, &HashMap::new()),
+                    DeltaOperation::Remove { agent_id } => self.close(agent_id, now_ms),
                 }
                 self.anchor_ms = Some(now_ms);
             }
@@ -508,42 +335,33 @@ impl ServiceRecap {
         }
     }
 
-    fn evaluate(
+    pub(super) fn evaluate(
         &self,
         scope: Option<Option<&str>>,
         now_ms: i64,
-        with_rows: bool,
     ) -> (RecapSummary, Vec<RecapAgentRow>) {
         let mut total = Accumulator::default();
         total.summary.truncated = self.truncated;
         total.summary.partial = self.truncated;
-        let mut rows: HashMap<String, (String, Accumulator)> = HashMap::new();
-        for entry in &self.closed {
-            if entry.gap {
+        let mut rows: HashMap<&str, (&str, Accumulator)> = HashMap::new();
+        for entry in self
+            .closed
+            .iter()
+            .map(Option::as_ref)
+            .chain(self.current.values().map(Some))
+        {
+            let Some(item) = entry else {
                 total.summary.partial = true;
                 total.summary.interrupted = true;
-            } else if in_scope(scope, entry.workspace_id.as_deref()) {
-                total.closed(entry, scope.is_some());
-                if with_rows {
-                    let (name, row) = rows
-                        .entry(entry.agent_id.clone())
-                        .or_insert_with(|| (entry.agent_name.clone(), Accumulator::default()));
-                    *name = entry.agent_name.clone();
-                    row.closed(entry, scope.is_some());
-                }
+                continue;
+            };
+            if !in_scope(scope, item.workspace.id.as_deref()) {
+                continue;
             }
-        }
-        for (id, current) in &self.current {
-            if in_scope(scope, current.workspace_id.as_deref()) {
-                total.current(id, current, scope.is_some(), now_ms);
-                if with_rows {
-                    let (name, row) = rows
-                        .entry(id.clone())
-                        .or_insert_with(|| (current.agent_name.clone(), Accumulator::default()));
-                    *name = current.agent_name.clone();
-                    row.current(id, current, scope.is_some(), now_ms);
-                }
-            }
+            total.add(item, scope.is_some(), now_ms);
+            let (name, row) = rows.entry(&item.id).or_default();
+            *name = &item.name;
+            row.add(item, scope.is_some(), now_ms);
         }
         let mut rows = rows
             .into_iter()
@@ -551,55 +369,41 @@ impl ServiceRecap {
                 row.summary.truncated = self.truncated;
                 row.summary.partial |= self.truncated;
                 RecapAgentRow {
-                    id,
-                    name,
+                    id: id.to_owned(),
+                    name: name.to_owned(),
                     summary: row.finish(),
                 }
             })
             .collect::<Vec<_>>();
-        if with_rows {
-            rows.sort_by(|a, b| a.id.cmp(&b.id));
-        }
+        rows.sort_by(|a, b| a.id.cmp(&b.id));
         (total.finish(), rows)
     }
 
     pub fn summary(&self, scope: Option<&str>, now_ms: i64) -> RecapSummary {
-        self.evaluate(scope.map(Some), now_ms, false).0
+        self.evaluate(scope.map(Some), now_ms).0
     }
 
     pub fn rows(&self, scope: Option<&str>, now_ms: i64) -> Vec<RecapAgentRow> {
-        self.evaluate(scope.map(Some), now_ms, true).1
+        self.evaluate(scope.map(Some), now_ms).1
     }
 
     pub fn summary_missing(&self, now_ms: i64) -> RecapSummary {
-        self.evaluate(Some(None), now_ms, false).0
+        self.evaluate(Some(None), now_ms).0
     }
 
     pub fn rows_missing(&self, now_ms: i64) -> Vec<RecapAgentRow> {
-        self.evaluate(Some(None), now_ms, true).1
+        self.evaluate(Some(None), now_ms).1
     }
 
     /// Scopes represented by retained history or current agents, not the unbounded feed catalog.
     pub fn workspaces(&self) -> Vec<RecapWorkspace> {
         let mut result = Vec::new();
         let mut seen = HashSet::new();
-        for (id, label) in self
-            .current
-            .values()
-            .map(|c| (&c.workspace_id, &c.workspace_label))
-            .chain(
-                self.closed
-                    .iter()
-                    .rev()
-                    .filter(|c| !c.gap)
-                    .map(|c| (&c.workspace_id, &c.workspace_label)),
-            )
-        {
-            if seen.insert(id.clone()) {
-                result.push(RecapWorkspace {
-                    id: id.clone(),
-                    label: label.clone(),
-                });
+        let mut active: Vec<_> = self.current.values().collect();
+        active.sort_unstable_by(|a, b| a.workspace.id.cmp(&b.workspace.id));
+        for item in active.into_iter().chain(self.closed.iter().rev().flatten()) {
+            if seen.insert(&item.workspace.id) {
+                result.push(item.workspace.clone());
                 if result.len() == RECAP_CAP {
                     break;
                 }
@@ -611,18 +415,6 @@ impl ServiceRecap {
 
 fn in_scope(scope: Option<Option<&str>>, workspace: Option<&str>) -> bool {
     scope.is_none_or(|id| workspace == id)
-}
-
-fn label(agent: &AgentRecord, catalog: &[WorkspaceRecord]) -> String {
-    agent.workspace_id.as_deref().map_or_else(
-        || "Missing workspace".into(),
-        |id| {
-            catalog
-                .iter()
-                .find(|w| w.id == id)
-                .map_or_else(|| id.to_owned(), |w| w.label.clone())
-        },
-    )
 }
 
 fn add_duration(summary: &mut RecapSummary, state: &AgentState, ms: u64) {
@@ -639,7 +431,7 @@ fn add_duration(summary: &mut RecapSummary, state: &AgentState, ms: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::SessionStats;
+    use crate::protocol::{SessionStats, WorkspaceRecord};
 
     fn agent(id: &str, state: AgentState, entered: &str, workspace: &str) -> AgentRecord {
         AgentRecord {
@@ -682,10 +474,58 @@ mod tests {
         AgentStateEvent::Delta {
             version: 1,
             mode,
-            operation: DeltaOperation::Upsert,
-            agent: Some(agent),
-            agent_id: None,
+            operation: DeltaOperation::upsert(agent),
         }
+    }
+
+    #[test]
+    fn one_observed_wait_across_a_workspace_move_and_an_outage() {
+        let mut recap = ServiceRecap::default();
+        let a = agent("a", AgentState::Blocked, "1", "one");
+        let moved = agent("a", AgentState::Blocked, "1", "two");
+        for (at, cook) in [(1000, a), (3000, moved.clone()), (4000, moved.clone())] {
+            recap.apply_at(
+                &snapshot(vec![cook], AppMode::Live, SourceStatus::Connected),
+                at,
+            );
+        }
+        recap.gap_at(6000);
+        let all = recap.summary(None, 8000);
+        assert_eq!(
+            (
+                all.blocked_ms,
+                all.median_wait_ms,
+                all.blocked_occurrences,
+                all.interrupted
+            ),
+            (3000, Some(3000.), 1, true)
+        );
+        assert_eq!(recap.summary(Some("one"), 8000).median_wait_ms, Some(2000.));
+        assert_eq!(recap.summary(Some("two"), 8000).median_wait_ms, Some(1000.));
+        recap.apply_at(
+            &snapshot(vec![moved.clone()], AppMode::Live, SourceStatus::Connected),
+            9000,
+        );
+        let unknown = AgentRecord {
+            state_known: Some(false),
+            ..moved
+        };
+        recap.apply_at(&upsert(unknown, AppMode::Live), 10000);
+        let all = recap.summary(None, 12000);
+        assert_eq!(
+            (
+                all.blocked_ms,
+                all.median_wait_ms,
+                all.worst_wait_ms,
+                all.blocked_occurrences
+            ),
+            (4000, Some(4000.), Some(4000), 1)
+        );
+        assert_eq!(
+            recap.summary(Some("two"), 12000).median_wait_ms,
+            Some(2000.)
+        );
+        assert!(recap.rows(None, 12000)[0].summary.partial);
     }
 
     #[test]
@@ -990,6 +830,16 @@ mod tests {
         );
         assert!(recap.summary(None, 11_000).partial);
         assert!(recap.workspaces().is_empty());
+    }
+
+    #[test]
+    fn recap_uses_the_workspace_name_for_a_new_arrival_between_snapshots() {
+        let mut recap = ServiceRecap::default();
+        recap.apply_at(&snapshot(vec![], AppMode::Live, SourceStatus::Connected), 1);
+        let mut arriving = agent("a", AgentState::Working, "1", "w");
+        arriving.workspace = "/team/Kitchen".into();
+        recap.apply_at(&upsert(arriving, AppMode::Live), 2);
+        assert_eq!(recap.workspaces()[0].label, "/team/Kitchen");
     }
 
     #[test]

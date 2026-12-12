@@ -1,14 +1,10 @@
-import { test, expect } from "@playwright/test";
+import { test, expect, type Page } from "@playwright/test";
 import {
   COUNTS,
-  STATE_WORDS,
-  expectedNames,
   watchErrors,
   sceneMetrics,
   placard,
   boxesIntersect,
-  boardRowPoint,
-  collectStationNames,
 } from "./visual-helpers";
 
 test("attention demo identifies Codex blocking checkout-api and resuming", async ({
@@ -38,7 +34,7 @@ test("attention demo identifies Codex blocking checkout-api and resuming", async
   await expect(
     page.locator('.stationA11yMirror button[aria-label*="Blocked —"]'),
   ).toHaveCount(1);
-  await codex.evaluate((element) => element.click());
+  await codex.evaluate((element: HTMLElement) => element.click());
   await expect(details).toContainText("BLOCKED — AT THE PASS");
   await expect(details).toContainText("checkout-api");
   await expect
@@ -95,11 +91,38 @@ test("freezer matrix discloses and traverses 0 4 12 and 50 retained sessions", a
           .getByRole("navigation", { name: "Ended chefs" })
           .getByRole("button"),
       ).toHaveCount(total);
-      const inspector = await page.locator(".freezerInspector").boundingBox(),
-        service = await page.locator(".serviceStrip").boundingBox();
+      const inspector = await page.locator(".freezerInspector").boundingBox();
       expect(inspector).not.toBeNull();
-      expect(service).not.toBeNull();
-      expect(boxesIntersect(inspector!, service!)).toBe(false);
+      await expect(page.locator(".serviceStrip")).toBeHidden();
+      await expect(page.locator(".chromeFooter")).toBeVisible();
+      for (const control of await page
+        .locator(".chromeFooter, .demoPlacard:visible, .visualExplorer:visible")
+        .all()) {
+        expect(boxesIntersect(inspector!, (await control.boundingBox())!)).toBe(
+          false,
+        );
+      }
+      const bounds = Object.values(
+        (await sceneMetrics(page))!.spiritPoseBounds,
+      );
+      expect(bounds).toHaveLength(visible);
+      for (const cook of bounds)
+        expect(
+          boxesIntersect(inspector!, cook),
+          "the list must not cover a visible cook",
+        ).toBe(false);
+      if (total === 4) {
+        for (const cook of bounds) {
+          await page.mouse.click(
+            cook.x + cook.width / 2,
+            cook.y + cook.height / 2,
+          );
+          await expect(
+            page.getByRole("complementary", { name: /session summary$/ }),
+          ).toBeVisible();
+          await page.keyboard.press("Escape");
+        }
+      }
       const retention = total === 50 ? ", latest 50 retained" : "";
       await expect(page.getByLabel("Agent state announcements")).toHaveText(
         total === 0
@@ -129,7 +152,7 @@ test("freezer matrix discloses and traverses 0 4 12 and 50 retained sessions", a
           const inspector = await page
               .locator(".freezerInspector")
               .boundingBox(),
-            service = await page.locator(".serviceStrip").boundingBox(),
+            service = await page.locator(".chromeFooter").boundingBox(),
             summaryBox = await summary.boundingBox();
           expect(inspector).not.toBeNull();
           expect(service).not.toBeNull();
@@ -140,10 +163,24 @@ test("freezer matrix discloses and traverses 0 4 12 and 50 retained sessions", a
         await page.keyboard.press("Escape");
         await expect(buttons.last()).toBeFocused();
       }
+      if (total === 4) {
+        await page.getByRole("button", { name: "Freezer" }).click();
+        await expect
+          .poll(async () => (await sceneMetrics(page))?.view)
+          .toBe("kitchen");
+        // The same locations opened these summaries in the other room.
+        for (const cook of bounds) {
+          await page.mouse.click(
+            cook.x + cook.width / 2,
+            cook.y + cook.height / 2,
+          );
+          await expect(
+            page.getByRole("complementary", { name: /session summary$/ }),
+          ).toHaveCount(0);
+        }
+        expect((await sceneMetrics(page))!.spiritPoseBounds).toEqual({});
+      }
       if (total === 12 && viewport.width === 1280) {
-        const bounds = Object.values(
-          (await sceneMetrics(page))!.spiritPoseBounds,
-        );
         expect(
           new Set(
             bounds.map(
@@ -158,21 +195,49 @@ test("freezer matrix discloses and traverses 0 4 12 and 50 retained sessions", a
   expect(errors).toEqual([]);
 });
 
+const stateWords = {
+  idle: "Idle — prepping",
+  working: "Working — on the fire",
+  blocked: "Blocked —",
+  done: "Done — plated",
+} as const;
+const cooks = ["Codex", "Claude", "Hermes", "OpenClaw", "Gemini", "Aider"];
+
+async function expectStations(
+  page: Page,
+  preset: keyof typeof stateWords | "mixed",
+  count: number,
+) {
+  const controls = page.getByRole("navigation", { name: "Agent stations" }),
+    tip = page.getByRole("tooltip"),
+    identity = tip.locator("strong bdi"),
+    names = Array.from({ length: count }, (_, index) => {
+      if (preset !== "mixed")
+        return `mise-${String(index + 1).padStart(2, "0")}`;
+      const cycle = Math.floor(index / cooks.length) + 1;
+      return cooks[index % cooks.length]! + (cycle === 1 ? "" : `-${cycle}`);
+    });
+  await expect(controls.getByRole("button")).toHaveCount(count);
+  const visited = new Set<string>();
+  for (let i = 0; i < count; i++) {
+    await page.keyboard.press("ArrowRight");
+    const name = await identity.first().innerText();
+    const pane = names.indexOf(name) + 1;
+    expect(pane, name).toBeGreaterThan(0);
+    await expect(identity).toHaveText([name, new RegExp(`-${pane}$`)]);
+    if (preset !== "mixed") await expect(tip).toContainText(stateWords[preset]);
+    visited.add(name);
+  }
+  expect(visited).toEqual(new Set(names));
+}
+
 for (const preset of ["idle", "working", "blocked", "done", "mixed"] as const) {
   for (const count of COUNTS) {
     test(`${preset} x ${count} renders every station`, async ({ page }) => {
       const errors = watchErrors(page);
       await page.goto(`/?preset=${preset}&agents=${count}`);
       await expect(placard(page)).toBeVisible();
-      const names = await collectStationNames(page, count);
-      expect([...names].sort()).toEqual(
-        [...expectedNames(preset, count)].sort(),
-      );
-      if (preset !== "mixed") {
-        await expect(page.getByRole("tooltip")).toContainText(
-          STATE_WORDS[preset],
-        );
-      }
+      await expectStations(page, preset, count);
       expect(errors).toEqual([]);
     });
   }
@@ -197,7 +262,7 @@ for (const count of COUNTS) {
         }),
         buttons = navigation.getByRole("button");
       await expect(buttons).toHaveCount(Math.min(3, count));
-      await expect(buttons.first()).toHaveAttribute("tabindex", "-1");
+      await expect(navigation.locator('button[tabindex="0"]')).toHaveCount(1);
       await expect
         .poll(async () => sceneMetrics(page))
         .toMatchObject({
@@ -230,8 +295,8 @@ for (const count of COUNTS) {
       );
       await page.keyboard.press("Escape");
 
-      const point = boardRowPoint(viewport.width, viewport.height);
-      await page.mouse.click(point.x, point.y);
+      const { x, y, width, height } = painted!.board.rows[0]!.rect;
+      await page.mouse.click(x + width / 2, y + height / 2);
       await expect(summary).toBeVisible();
       await expect(summary).toContainText("86'D — SESSION ENDED");
       await expect(summary).toContainText("Done — plated");
@@ -256,9 +321,7 @@ for (const theme of ["light", "dinner"] as const) {
       const errors = watchErrors(page);
       await page.goto(`/?preset=mixed&agents=${count}&theme=${theme}`);
       await expect(placard(page)).toBeVisible();
-      expect([...(await collectStationNames(page, count))].sort()).toEqual(
-        [...expectedNames("mixed", count)].sort(),
-      );
+      await expectStations(page, "mixed", count);
       await page.getByRole("button", { name: "Open settings" }).click();
       await expect(
         page.getByRole("button", {
@@ -270,33 +333,26 @@ for (const theme of ["light", "dinner"] as const) {
   }
 }
 
-test("invalid preset and count fall back to mixed x 6", async ({ page }) => {
+test("an invalid preset keeps a valid URL roster and defaults a bad count to six", async ({
+  page,
+}) => {
   const errors = watchErrors(page);
   await page.goto("/?preset=bogus&agents=13");
+  await expectStations(page, "mixed", 13);
+  await page.goto("/?preset=bogus&agents=51");
   await expect(placard(page)).toBeVisible();
-  const names = await collectStationNames(page, 6);
-  expect([...names].sort()).toEqual([...expectedNames("mixed", 6)].sort());
+  await expectStations(page, "mixed", 6);
   expect(errors).toEqual([]);
 });
 
 test("visual mode never touches persisted storage", async ({ page }) => {
   await page.goto("/?preset=working&agents=2");
   await expect(placard(page)).toBeVisible();
-  const hint = page.getByRole("note");
-  await expect(hint).toBeVisible();
-  await hint.getByRole("button", { name: "Got it" }).click();
-  await expect(hint).toHaveCount(0);
   await page.getByRole("button", { name: "Open settings" }).click();
   await page.getByRole("switch", { name: "Service bell" }).click();
   await page.getByRole("button", { name: "Dinner" }).click();
   await page.getByRole("button", { name: "Close settings" }).click();
-  const stored = await page.evaluate(() => ({
-    settings: localStorage.getItem("herdr-mise:settings"),
-    hint: localStorage.getItem("mise-bell-hint"),
-    keys: Object.keys(localStorage),
-  }));
-  expect(stored.settings).toBeNull();
-  expect(stored.hint).toBeNull();
+  expect(await page.evaluate(() => Object.keys(localStorage))).toEqual([]);
   await page.reload();
-  await expect(page.getByRole("note")).toBeVisible();
+  await expect(placard(page)).toBeVisible();
 });

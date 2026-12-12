@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { basename, join } from "node:path";
 import { gzipSync } from "node:zlib";
 
@@ -9,49 +9,45 @@ const transferLimit = 1.5 * 1024 * 1024;
 if (!existsSync(manifestPath))
   throw new Error("Vite manifest missing; run the production build first.");
 const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
-const entries = Object.entries(manifest);
-const entry = entries.find(([, item]) => item.isEntry);
+const chunks = Object.values(manifest);
+const entry = chunks.find((chunk) => chunk.isEntry);
 if (!entry) throw new Error("No Vite entry chunk found.");
+const webgl = chunks.find((chunk) => chunk.name === "WebGLRenderer");
+if (!webgl)
+  throw new Error("WebGL renderer chunk missing from the production graph.");
 const loaded = new Set();
 function include(item) {
-  if (!item || loaded.has(item.file)) return;
+  if (loaded.has(item.file)) return;
   loaded.add(item.file);
   for (const dependency of item.imports ?? []) include(manifest[dependency]);
 }
-include(entry[1]);
-const webgl = entries.find(([key, item]) =>
-  /WebGLRenderer|browserAll/i.test(`${key} ${item.name ?? ""} ${item.file}`),
-);
-if (!webgl)
-  throw new Error("WebGL renderer chunk missing from the production graph.");
-include(webgl[1]);
-const runtime = [...loaded]
-  .filter((file) => file.endsWith(".js"))
-  .map((file) => ({
-    file,
-    raw: statSync(join(dist, file)).size,
-    gzip: gzipSync(readFileSync(join(dist, file))).length,
-  }));
-const runtimeRaw = runtime.reduce((sum, item) => sum + item.raw, 0);
-const runtimeGzip = runtime.reduce((sum, item) => sum + item.gzip, 0);
-function files(path) {
-  return readdirSync(path, { withFileTypes: true }).flatMap((item) =>
-    item.isDirectory() ? files(join(path, item.name)) : [join(path, item.name)],
-  );
+include(entry);
+include(webgl);
+
+const runtime = [...loaded].filter((file) => file.endsWith(".js"));
+const emitted = readdirSync(dist, { recursive: true, withFileTypes: true })
+  .filter((file) => file.isFile() && file.name !== "manifest.json")
+  .map((file) => join(file.parentPath, file.name));
+
+function measure(files) {
+  let raw = 0,
+    gzip = 0;
+  for (const file of files) {
+    const data = readFileSync(file);
+    raw += data.byteLength;
+    gzip += gzipSync(data).length;
+  }
+  return { raw, gzip };
 }
-const emitted = files(dist).filter((file) => !file.endsWith("manifest.json"));
-const totalRaw = emitted.reduce((sum, file) => sum + statSync(file).size, 0);
-const totalTransfer = emitted.reduce(
-  (sum, file) => sum + gzipSync(readFileSync(file)).length,
-  0,
+const js = measure(runtime.map((file) => join(dist, file)));
+const total = measure(emitted);
+console.log(
+  `Loaded WebGL JS: ${js.raw} bytes raw / ${js.gzip} bytes gzip (${runtime.map((file) => basename(file)).join(", ")})`,
 );
 console.log(
-  `Loaded WebGL JS: ${runtimeRaw} bytes raw / ${runtimeGzip} bytes gzip (${runtime.map((item) => basename(item.file)).join(", ")})`,
-);
-console.log(
-  `Total emitted client: ${totalRaw} bytes raw (not all assets load on every visit) / ${totalTransfer} bytes gzip size estimate`,
+  `Total emitted client: ${total.raw} bytes raw (not all assets load on every visit) / ${total.gzip} bytes gzip size estimate`,
 );
 console.log(
   `Size limits: WebGL path ${webglLimit} bytes gzip; total emitted ${transferLimit} bytes gzip (estimates, not HTTP wire measurements)`,
 );
-if (runtimeGzip > webglLimit || totalTransfer > transferLimit) process.exit(1);
+if (js.gzip > webglLimit || total.gzip > transferLimit) process.exit(1);

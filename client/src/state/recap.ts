@@ -5,25 +5,21 @@ import type {
 } from "../../../protocol/generated/agent-state-event";
 
 export const RECAP_LIMIT = 4096;
-type State = AgentRecord["state"];
-type Item = {
-  id: string;
-  name: string;
+// One observation per state in a workspace. A gap stops its clock. A move
+// starts a new local clock but carries the wait across workspaces.
+type Observation = Pick<
+  AgentRecord,
+  "id" | "name" | "state" | "stateEnteredAt"
+> & {
   workspaceId: string | null;
   label: string;
-  state: State | "unknown" | "gap";
-  generation: string;
-  start: number | null;
-  duration: number;
-  wait: number | null;
-  waitStart: number | null;
-  accumulatedWait: number;
-  scopedAccum: number;
-  scopedWait: number | null;
-  occurrence: boolean;
-  ended: boolean;
+  startedAt: number;
+  since: number | null;
+  observedMs: number;
+  priorMs: number;
+  continued: boolean;
+  moved: boolean;
   partial: boolean;
-  moved?: boolean;
 };
 export type RecapRow = {
   id: string;
@@ -44,7 +40,11 @@ export type RecapSummary = RecapRow & {
   agents: RecapRow[];
   workspaces: { id: string | null; label: string }[];
 };
-const elapsed = (a: number, b: number) => Math.max(0, b - a);
+function duration(item: Observation, at: number) {
+  return (
+    item.observedMs + (item.since === null ? 0 : Math.max(0, at - item.since))
+  );
+}
 const fresh = (id: string, name: string): RecapRow => ({
   id,
   name,
@@ -59,194 +59,106 @@ const fresh = (id: string, name: string): RecapRow => ({
 });
 
 export class ServiceRecap {
-  revision = 0;
-  private closed: Item[] = [];
-  private current = new Map<string, Item>();
+  private closed: (Observation | null)[] = [];
+  private current = new Map<string, Observation>();
   private anchor: number | null = null;
   private mode: AppMode | null = null;
   private truncated = false;
-  private startedAt: number | null = null;
   private catalog = new Map<string, string>();
 
-  private push(item: Item) {
-    this.revision++;
+  private push(item: Observation | null) {
     if (this.closed.length === RECAP_LIMIT) {
       this.closed.shift();
       this.truncated = true;
     }
     this.closed.push(item);
   }
-  private close(id: string, at: number, completed: boolean, moved = false) {
+
+  private close(id: string, at: number, moved = false) {
     const item = this.current.get(id);
     if (!item) return;
     this.current.delete(id);
-    this.revision++;
-    if (item.start !== null)
-      this.push({
-        ...item,
-        duration: elapsed(item.start, at),
-        wait:
-          item.state === "blocked" && completed && item.waitStart !== null
-            ? item.accumulatedWait + elapsed(item.waitStart, at)
-            : null,
-        scopedWait:
-          item.state === "blocked" && (completed || moved)
-            ? item.scopedAccum + elapsed(item.start, at)
-            : null,
-        partial: item.partial,
-        moved,
-      });
+    item.observedMs = duration(item, at);
+    item.since = null;
+    item.moved = moved;
+    this.push(item);
   }
-  private label(agent: AgentRecord) {
-    return (
-      (agent.workspaceId === undefined
-        ? undefined
-        : this.catalog.get(agent.workspaceId)) ?? agent.workspace
-    );
-  }
+
   private record(agent: AgentRecord, at: number) {
-    const old = this.current.get(agent.id),
-      state =
-        agent.state === "ended"
-          ? "ended"
-          : agent.stateKnown === false
-            ? "unknown"
-            : agent.state;
-    if (state === "ended") {
-      const active = old !== undefined;
-      this.close(agent.id, at, true);
-      if (
-        !active &&
-        this.closed.some(
-          (item) =>
-            item.ended &&
-            item.id === agent.id &&
-            item.generation === agent.stateEnteredAt,
-        )
-      )
-        return;
-      this.push({
-        id: agent.id,
-        name: agent.name,
-        workspaceId: agent.workspaceId ?? null,
-        label: this.label(agent),
-        state,
-        generation: agent.stateEnteredAt,
-        start: null,
-        duration: 0,
-        wait: null,
-        waitStart: null,
-        accumulatedWait: 0,
-        scopedAccum: 0,
-        scopedWait: null,
-        occurrence: false,
-        ended: true,
-        partial: false,
-      });
+    const { id, name, state, stateEnteredAt } = agent,
+      old = this.current.get(id),
+      workspaceId = agent.workspaceId ?? null,
+      label =
+        (agent.workspaceId === undefined
+          ? undefined
+          : this.catalog.get(agent.workspaceId)) ?? agent.workspace;
+    if (state !== "ended" && agent.stateKnown === false) {
+      if (old) old.partial = true;
+      this.close(id, at);
       return;
     }
     const same =
       old?.state === state &&
-      Date.parse(agent.stateEnteredAt) <= Date.parse(old.generation);
-    const moved = old?.workspaceId !== (agent.workspaceId ?? null);
-    if (same && !moved) {
-      if (old) {
-        if (
-          old.start === null ||
-          old.name !== agent.name ||
-          old.label !== this.label(agent)
-        )
-          this.revision++;
-        old.name = agent.name;
-        old.label = this.label(agent);
-        if (old.start === null) {
-          old.start = at;
-          old.waitStart = state === "blocked" ? at : null;
-          old.partial = true;
-        }
-      }
+      (old.stateEnteredAt === stateEnteredAt ||
+        Date.parse(stateEnteredAt) <= Date.parse(old.stateEnteredAt));
+    if (same && old.workspaceId === workspaceId) {
+      old.name = name;
+      old.label = label;
+      old.since ??= at;
       return;
     }
-    this.close(agent.id, at, !same, moved);
+    if (
+      state === "ended" &&
+      !old &&
+      this.closed.some(
+        (item) =>
+          item?.state === "ended" &&
+          item.id === id &&
+          item.stateEnteredAt === stateEnteredAt,
+      )
+    )
+      return;
+    this.close(id, at, same);
+    const item: Observation = {
+      id,
+      name,
+      state,
+      stateEnteredAt,
+      workspaceId,
+      label,
+      startedAt: at,
+      since: state === "ended" ? null : at,
+      observedMs: 0,
+      priorMs: same ? old.priorMs + old.observedMs : 0,
+      continued: same,
+      moved: false,
+      partial: same && old.partial,
+    };
+    if (state === "ended") return this.push(item);
     if (this.current.size === RECAP_LIMIT) {
-      const first = this.current.keys().next().value;
-      if (first) this.current.delete(first);
+      this.current.delete(this.current.keys().next().value!);
       this.truncated = true;
     }
-    this.current.set(agent.id, {
-      id: agent.id,
-      name: agent.name,
-      workspaceId: agent.workspaceId ?? null,
-      label: this.label(agent),
-      state,
-      generation: agent.stateEnteredAt,
-      start: at,
-      duration: 0,
-      wait: null,
-      waitStart: state === "blocked" ? at : null,
-      accumulatedWait:
-        state === "blocked" && same && old
-          ? old.accumulatedWait +
-            (moved && old.waitStart !== null ? elapsed(old.waitStart, at) : 0)
-          : 0,
-      scopedAccum:
-        state === "blocked" && same && !moved ? (old?.scopedAccum ?? 0) : 0,
-      scopedWait: null,
-      occurrence: !same,
-      ended: false,
-      partial: Boolean(same && old?.partial),
-      moved,
-    });
-    this.revision++;
+    this.current.set(id, item);
   }
+
   gap() {
-    if (this.anchor === null) return;
-    for (const id of [...this.current.keys()]) {
-      const old = this.current.get(id)!;
-      this.close(id, this.anchor, false);
-      this.current.set(id, {
-        ...old,
-        start: null,
-        waitStart: null,
-        accumulatedWait:
-          old.accumulatedWait +
-          (old.waitStart !== null ? elapsed(old.waitStart, this.anchor) : 0),
-        scopedAccum:
-          old.scopedAccum +
-          (old.state === "blocked" && old.start !== null
-            ? elapsed(old.start, this.anchor)
-            : 0),
-        occurrence: false,
-        partial: true,
-      });
+    if (this.anchor === null && this.closed.at(-1) === null) return;
+    if (this.anchor !== null) {
+      for (const item of this.current.values()) {
+        item.observedMs = duration(item, this.anchor);
+        item.since = null;
+        item.partial = true;
+      }
+      this.anchor = null;
     }
-    this.anchor = null;
-    this.push({
-      id: "",
-      name: "",
-      workspaceId: null,
-      label: "",
-      state: "gap",
-      generation: "",
-      start: null,
-      duration: 0,
-      wait: null,
-      waitStart: null,
-      accumulatedWait: 0,
-      scopedAccum: 0,
-      scopedWait: null,
-      occurrence: false,
-      ended: false,
-      partial: true,
-    });
+    this.push(null);
   }
+
   apply(event: AgentStateEvent, now: number) {
     if (event.type === "heartbeat") return;
-    if (this.mode !== null && this.mode !== event.mode) {
-      const revision = this.revision + 1;
+    if (this.mode !== null && this.mode !== event.mode)
       Object.assign(this, new ServiceRecap());
-      this.revision = revision;
-    }
     this.mode = event.mode;
     if (event.type === "snapshot") {
       if (event.mode === "live" && event.sourceStatus !== "connected") {
@@ -258,14 +170,13 @@ export class ServiceRecap {
       );
       const ids = new Set(event.agents.map((agent) => agent.id));
       for (const id of this.current.keys())
-        if (!ids.has(id)) this.close(id, now, true);
+        if (!ids.has(id)) this.close(id, now);
       for (const agent of event.agents) this.record(agent, now);
     } else {
       if (this.anchor === null) return;
       if (event.operation === "upsert") this.record(event.agent, now);
-      else this.close(event.agentId, now, true);
+      else this.close(event.agentId, now);
     }
-    this.startedAt ??= now;
     this.anchor = now;
   }
   summary(scope: string | null | undefined, now: number): RecapSummary {
@@ -275,25 +186,8 @@ export class ServiceRecap {
     const all = fresh("", "All");
     let interrupted = false;
     let scopedStart: number | null = null;
-    for (const item of [
-      ...this.closed,
-      ...[...this.current.values()]
-        .filter((item) => item.start !== null && this.anchor !== null)
-        .map((item) => ({
-          ...item,
-          duration: elapsed(item.start!, now),
-          wait:
-            item.state === "blocked" && item.waitStart !== null
-              ? item.accumulatedWait + elapsed(item.waitStart, now)
-              : null,
-          scopedWait:
-            item.state === "blocked"
-              ? item.scopedAccum + elapsed(item.start!, now)
-              : null,
-          partial: true,
-        })),
-    ]) {
-      if (item.state === "gap") {
+    for (const item of [...this.closed, ...this.current.values()]) {
+      if (!item) {
         interrupted = true;
         continue;
       }
@@ -310,33 +204,56 @@ export class ServiceRecap {
           : item.workspaceId !== scope)
       )
         continue;
-      if (item.start !== null)
-        scopedStart = Math.min(scopedStart ?? item.start, item.start);
+      if (item.state !== "ended")
+        scopedStart = Math.min(scopedStart ?? item.startedAt, item.startedAt);
       const row = rows.get(item.id) ?? fresh(item.id, item.name);
       row.name = item.name;
-      if (item.state === "working") row.workingMs += item.duration;
-      if (item.state === "blocked") {
-        row.blockedMs += item.duration;
-        row.blockedOccurrences += Number(item.occurrence);
+      row.partial ||=
+        item.since !== null ||
+        item.partial ||
+        (scope !== null && (item.moved || item.continued));
+      switch (item.state) {
+        case "working":
+          row.workingMs += duration(item, now);
+          break;
+        case "blocked": {
+          const observed = duration(item, now);
+          row.blockedMs += observed;
+          if (!item.continued) row.blockedOccurrences++;
+          if (scope !== null || !item.moved) {
+            const samples = waits.get(item.id) ?? [];
+            samples.push(observed + (scope === null ? item.priorMs : 0));
+            waits.set(item.id, samples);
+          }
+          break;
+        }
+        case "done":
+          if (!item.continued) row.plated++;
+          break;
+        case "ended":
+          row.ended++;
+          break;
+        case "idle":
+          break;
+        default:
+          item.state satisfies never;
       }
-      if (item.state === "done") row.plated += Number(item.occurrence);
-      row.ended += Number(item.ended);
-      row.partial ||= item.partial || (scope !== null && item.moved === true);
-      const sample = scope === null ? item.wait : item.scopedWait;
-      if (sample !== null)
-        waits.set(item.id, [...(waits.get(item.id) ?? []), sample]);
       rows.set(item.id, row);
     }
     const values = [...rows.values()];
     const combine = (row: RecapRow, samples: number[]) => {
       samples.sort((a, b) => a - b);
-      row.medianWaitMs = samples.length
-        ? (samples[(samples.length - 1) >> 1] + samples[samples.length >> 1]) /
-          2
-        : null;
+      if (samples.length) {
+        const middle = Math.floor(samples.length / 2);
+        row.medianWaitMs =
+          samples.length % 2
+            ? samples[middle]!
+            : (samples[middle - 1]! + samples[middle]!) / 2;
+      }
       row.worstWaitMs = samples.at(-1) ?? null;
     };
     for (const row of values) {
+      row.partial ||= this.truncated;
       all.workingMs += row.workingMs;
       all.blockedMs += row.blockedMs;
       all.blockedOccurrences += row.blockedOccurrences;
@@ -351,11 +268,7 @@ export class ServiceRecap {
       partial: all.partial || interrupted || this.truncated,
       interrupted,
       truncated: this.truncated,
-      startedAt:
-        scopedStart ??
-        (scope === null && !this.closed.length && !this.current.size
-          ? this.startedAt
-          : null),
+      startedAt: scopedStart,
       agents: values,
       workspaces: [...workspaces].map(([id, label]) => ({ id, label })),
     };

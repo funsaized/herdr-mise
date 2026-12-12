@@ -1,7 +1,7 @@
-use super::recap::ServiceRecap;
+use super::recap::{RecapWorkspace, ServiceRecap};
 use crate::protocol::{
-    AgentRecord, AgentState, AgentStateEvent, AppMode, DeltaOperation, SourceDiagnostic,
-    SourceStatus, WorkspaceRecord,
+    AgentRecord, AgentState, AgentStateEvent, AppMode, DeltaOperation, SessionStats,
+    SourceDiagnostic, SourceStatus, WorkspaceRecord,
 };
 use time::{format_description::well_known::Rfc3339, UtcDateTime};
 
@@ -10,12 +10,10 @@ pub(crate) const BOARD_CAP: usize = 64;
 #[derive(Debug, Clone, PartialEq)]
 pub struct BoardEntry {
     pub id: String,
-    source_id: String,
+    pub(super) lifetime_id: String,
     pub name: String,
-    pub runtime_ms: u64,
-    pub tickets: u64,
-    pub tickets_available: Option<bool>,
-    pub final_state: AgentState,
+    pub session: SessionStats,
+    pub final_state: Option<AgentState>,
 }
 
 #[derive(Debug)]
@@ -25,18 +23,18 @@ pub struct AgentTable {
     source_diagnostic: Option<SourceDiagnostic>,
     agents: Vec<AgentRecord>,
     board: Vec<BoardEntry>,
+    last_lifetime: u64,
     workspaces: Vec<WorkspaceRecord>,
     recap: ServiceRecap,
 }
 
-#[derive(Debug, PartialEq)]
-pub struct ServiceSummary {
+#[derive(Debug, Default)]
+pub struct ServiceSummary<'a> {
     pub working: usize,
-    pub blocked: usize,
+    pub blocked: Vec<&'a AgentRecord>,
     pub plated: usize,
+    pub idle: usize,
     pub unknown: usize,
-    pub visible: usize,
-    pub hidden_done: usize,
 }
 
 impl Default for AgentTable {
@@ -47,6 +45,7 @@ impl Default for AgentTable {
             source_diagnostic: None,
             agents: Vec::new(),
             board: Vec::new(),
+            last_lifetime: 0,
             workspaces: Vec::new(),
             recap: ServiceRecap::default(),
         }
@@ -71,47 +70,34 @@ impl AgentTable {
             } => {
                 if mode != self.mode {
                     self.board.clear();
+                    self.agents.clear();
                 }
                 self.mode = mode;
                 self.source_status = source_status;
                 self.source_diagnostic = source_diagnostic;
                 self.workspaces = workspaces.unwrap_or_default();
-                let prior_agents = std::mem::take(&mut self.agents);
-                for agent in agents {
-                    if agent.state == AgentState::Ended {
-                        let current = self.agents.iter().position(|entry| entry.id == agent.id);
-                        let prior_state = current
-                            .map(|index| self.agents.remove(index).state)
-                            .or_else(|| {
-                                prior_agents
-                                    .iter()
-                                    .find(|prior| prior.id == agent.id)
-                                    .map(|prior| prior.state.clone())
-                            });
-                        self.end(agent, prior_state);
-                    } else {
-                        self.upsert(agent);
+                self.workspaces.sort_by(|a, b| a.id.cmp(&b.id));
+                // Feed snapshots already contain the complete ordered live roster.
+                // Events from fixture replays can also include repeats and endings.
+                if agents.iter().all(|agent| agent.state != AgentState::Ended)
+                    && agents.is_sorted_by(|a, b| a.id < b.id)
+                {
+                    self.agents = agents;
+                } else {
+                    let prior = std::mem::take(&mut self.agents);
+                    for agent in agents {
+                        self.upsert(agent, &prior);
                     }
                 }
             }
             AgentStateEvent::Delta {
-                mode,
-                operation,
-                agent,
-                agent_id,
-                ..
+                mode, operation, ..
             } => {
                 self.mode = mode;
                 match operation {
-                    DeltaOperation::Upsert => {
-                        if let Some(agent) = agent {
-                            self.upsert(agent);
-                        }
-                    }
-                    DeltaOperation::Remove => {
-                        if let Some(id) = agent_id {
-                            self.agents.retain(|agent| agent.id != id);
-                        }
+                    DeltaOperation::Upsert { agent } => self.upsert(*agent, &[]),
+                    DeltaOperation::Remove { agent_id } => {
+                        self.agents.retain(|agent| agent.id != agent_id)
                     }
                 }
             }
@@ -146,54 +132,29 @@ impl AgentTable {
         self.board
             .iter()
             .enumerate()
-            .find(|(_, entry)| entry.id == id)
+            .find(|(_, entry)| entry.lifetime_id == id)
     }
-    pub fn service_summary(&self) -> ServiceSummary {
-        self.service_summary_scoped(None)
+    pub fn disconnected(&self) -> bool {
+        self.mode == AppMode::Live && self.source_status != SourceStatus::Connected
     }
-    pub fn service_summary_scoped(&self, scope: Option<&str>) -> ServiceSummary {
-        let agents = self.scoped_agents(scope).collect::<Vec<_>>();
-        let known = agents
-            .iter()
-            .copied()
-            .filter(|agent| agent.state_known != Some(false));
-        ServiceSummary {
-            working: known
-                .clone()
-                .filter(|agent| agent.state == AgentState::Working)
-                .count(),
-            blocked: known
-                .clone()
-                .filter(|agent| agent.state == AgentState::Blocked)
-                .count(),
-            plated: known
-                .filter(|agent| agent.state == AgentState::Done)
-                .count(),
-            unknown: agents
-                .iter()
-                .filter(|agent| agent.state_known == Some(false))
-                .count(),
-            visible: agents.len(),
-            hidden_done: 0,
-        }
-    }
-    pub fn blocked_agents(&self) -> Vec<&AgentRecord> {
-        let mut blocked = self
-            .agents
-            .iter()
-            .filter(|agent| agent.state == AgentState::Blocked && agent.state_known != Some(false))
-            .collect::<Vec<_>>();
-        blocked.sort_by(|a, b| {
-            let a_time = UtcDateTime::parse(&a.state_entered_at, &Rfc3339).ok();
-            let b_time = UtcDateTime::parse(&b.state_entered_at, &Rfc3339).ok();
-            match (a_time, b_time) {
-                (Some(a_time), Some(b_time)) => a_time.cmp(&b_time).then_with(|| a.id.cmp(&b.id)),
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (None, None) => a.id.cmp(&b.id),
+
+    pub fn service_summary<'a>(&'a self, scope: Option<&'a str>) -> ServiceSummary<'a> {
+        let mut summary = ServiceSummary::default();
+        for agent in self.scoped_agents(scope) {
+            match agent.observed_state() {
+                None => summary.unknown += 1,
+                Some(AgentState::Working) => summary.working += 1,
+                Some(AgentState::Blocked) => summary.blocked.push(agent),
+                Some(AgentState::Done) => summary.plated += 1,
+                Some(AgentState::Idle) => summary.idle += 1,
+                Some(AgentState::Ended) => {}
             }
+        }
+        summary.blocked.sort_by_cached_key(|agent| {
+            let entered = UtcDateTime::parse(&agent.state_entered_at, &Rfc3339).ok();
+            (entered.is_none(), entered, agent.id.as_str())
         });
-        blocked
+        summary
     }
 
     pub fn workspaces(&self) -> &[WorkspaceRecord] {
@@ -201,13 +162,27 @@ impl AgentTable {
     }
 
     pub fn workspace(&self, id: &str) -> Option<&WorkspaceRecord> {
-        self.workspaces.iter().find(|workspace| workspace.id == id)
+        self.workspaces
+            .binary_search_by(|workspace| workspace.id.as_str().cmp(id))
+            .ok()
+            .map(|index| &self.workspaces[index])
+    }
+
+    pub fn recap_workspaces(&self) -> Vec<RecapWorkspace> {
+        // The current catalog can rename a workspace after its last cook left.
+        let mut retained = self.recap.workspaces();
+        for entry in &mut retained {
+            if let Some(workspace) = entry.id.as_deref().and_then(|id| self.workspace(id)) {
+                entry.label.clone_from(&workspace.label);
+            }
+        }
+        retained
     }
 
     pub fn scoped_agents<'a>(
         &'a self,
         scope: Option<&'a str>,
-    ) -> impl Iterator<Item = &'a AgentRecord> + 'a {
+    ) -> impl DoubleEndedIterator<Item = &'a AgentRecord> + 'a {
         self.agents.iter().filter(move |agent| match scope {
             Some(id) => agent.workspace_id.as_deref() == Some(id),
             None => true,
@@ -219,19 +194,20 @@ impl AgentTable {
             Some(id) => self
                 .agents
                 .iter()
-                .filter(|agent| {
-                    agent.state == AgentState::Blocked && agent.workspace_id.as_deref() != Some(id)
-                })
+                .filter(|agent| agent.is_blocked() && agent.workspace_id.as_deref() != Some(id))
                 .count(),
             None => 0,
         }
     }
 
-    fn upsert(&mut self, agent: AgentRecord) {
+    fn upsert(&mut self, agent: AgentRecord, prior: &[AgentRecord]) {
         let existing = self.agents.iter().position(|entry| entry.id == agent.id);
         if agent.state == AgentState::Ended {
-            let final_state = existing.map(|index| self.agents.remove(index).state);
-            self.end(agent, final_state);
+            let current = existing.map(|index| self.agents.remove(index));
+            let last = current
+                .as_ref()
+                .or_else(|| prior.iter().find(|entry| entry.id == agent.id));
+            self.end(agent, last);
         } else if let Some(index) = existing {
             self.agents[index] = agent;
         } else {
@@ -239,60 +215,39 @@ impl AgentTable {
         }
     }
 
-    fn end(&mut self, agent: AgentRecord, prior_final_state: Option<AgentState>) {
-        if prior_final_state.is_none() {
-            if let Some(index) = self
+    fn end(&mut self, agent: AgentRecord, last: Option<&AgentRecord>) {
+        if last.is_none() {
+            if let Some(existing) = self
                 .board
-                .iter()
-                .rposition(|entry| same_identity(entry, &agent.id))
+                .iter_mut()
+                .rev()
+                .find(|entry| entry.id == agent.id)
             {
-                let mut existing = self.board.remove(index);
                 existing.name = agent.name;
-                existing.runtime_ms = agent.session.runtime_ms;
-                existing.tickets = agent.session.tickets;
-                existing.tickets_available = agent.session.tickets_available;
-                self.board.insert(index, existing);
+                existing.session = agent.session;
                 return;
             }
         }
-        let id = next_board_id(&self.board, &agent.id);
+        // Freezer selection is independent of the live terminal id.
+        self.last_lifetime += 1;
         self.board.push(BoardEntry {
-            id,
-            source_id: agent.id,
+            id: agent.id,
+            lifetime_id: self.last_lifetime.to_string(),
             name: agent.name,
-            runtime_ms: agent.session.runtime_ms,
-            tickets: agent.session.tickets,
-            tickets_available: agent.session.tickets_available,
-            final_state: prior_final_state.unwrap_or(AgentState::Ended),
+            session: agent.session,
+            final_state: last.map_or(Some(AgentState::Ended), |cook| {
+                cook.observed_state().cloned()
+            }),
         });
-        self.trim_board();
-    }
-
-    fn trim_board(&mut self) {
-        while self.board.len() > BOARD_CAP {
+        if self.board.len() > BOARD_CAP {
             self.board.remove(0);
         }
     }
 }
 
-fn same_identity(entry: &BoardEntry, agent_id: &str) -> bool {
-    entry.source_id == agent_id
-}
-
-fn next_board_id(board: &[BoardEntry], agent_id: &str) -> String {
-    if !board.iter().any(|entry| entry.id == agent_id) {
-        return agent_id.into();
-    }
-    (1..)
-        .map(|suffix| format!("{agent_id}:{suffix}"))
-        .find(|id| !board.iter().any(|entry| entry.id == *id))
-        .unwrap_or_else(|| unreachable!("unbounded board identity space"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{AgentState, SessionStats};
 
     fn fixture(name: &str) -> AgentStateEvent {
         let text = std::fs::read_to_string(format!(
@@ -329,9 +284,7 @@ mod tests {
         AgentStateEvent::Delta {
             version: 1,
             mode: AppMode::Live,
-            operation: DeltaOperation::Upsert,
-            agent: Some(agent),
-            agent_id: None,
+            operation: DeltaOperation::upsert(agent),
         }
     }
 
@@ -367,7 +320,10 @@ mod tests {
 
         let upsert = fixture("delta-upsert.v1.json");
         let expected_upsert = match &upsert {
-            AgentStateEvent::Delta { agent, .. } => agent.clone().unwrap(),
+            AgentStateEvent::Delta {
+                operation: DeltaOperation::Upsert { agent },
+                ..
+            } => agent.as_ref().clone(),
             _ => unreachable!(),
         };
         table.apply(upsert);
@@ -424,9 +380,9 @@ mod tests {
         table.apply(AgentStateEvent::Delta {
             version: 1,
             mode: AppMode::Live,
-            operation: DeltaOperation::Remove,
-            agent: None,
-            agent_id: Some("b".into()),
+            operation: DeltaOperation::Remove {
+                agent_id: "b".into(),
+            },
         });
         assert_eq!(
             table
@@ -452,30 +408,41 @@ mod tests {
             record("working", AgentState::Working, 0, 0),
             record("done", AgentState::Done, 0, 0),
             newer,
+            AgentRecord {
+                id: "B".into(),
+                ..tied_b.clone()
+            },
+            AgentRecord {
+                id: "🍲".into(),
+                ..tied_b.clone()
+            },
+            AgentRecord {
+                id: "\u{e000}".into(),
+                ..tied_b.clone()
+            },
             tied_b,
             tied_a,
             unknown,
         ] {
             table.apply(upsert(agent));
         }
+        let summary = table.service_summary(None);
         assert_eq!(
-            table.service_summary(),
-            ServiceSummary {
-                working: 1,
-                blocked: 3,
-                plated: 1,
-                unknown: 1,
-                visible: 6,
-                hidden_done: 0,
-            }
+            (
+                summary.working,
+                summary.plated,
+                summary.idle,
+                summary.unknown
+            ),
+            (1, 1, 0, 1)
         );
         assert_eq!(
-            table
-                .blocked_agents()
+            summary
+                .blocked
                 .iter()
                 .map(|agent| agent.id.as_str())
                 .collect::<Vec<_>>(),
-            ["a", "b", "z"]
+            ["B", "a", "b", "\u{e000}", "🍲", "z"]
         );
     }
 
@@ -487,9 +454,12 @@ mod tests {
         table.apply(upsert(prior));
         table.apply(upsert(record("a", AgentState::Ended, 100, 4)));
         assert_eq!(table.agents().count(), 0);
-        assert_eq!(table.board()[0].final_state, AgentState::Blocked);
+        assert_eq!(table.board()[0].final_state, Some(AgentState::Blocked));
         assert_eq!(
-            (table.board()[0].runtime_ms, table.board()[0].tickets),
+            (
+                table.board()[0].session.runtime_ms,
+                table.board()[0].session.tickets
+            ),
             (100, 4)
         );
 
@@ -517,9 +487,12 @@ mod tests {
             ["a", "b", "c", "d"]
         );
         assert_eq!(table.board()[2].name, "updated-c");
-        assert_eq!(table.board()[2].final_state, AgentState::Ended);
+        assert_eq!(table.board()[2].final_state, Some(AgentState::Ended));
         assert_eq!(
-            (table.board()[2].runtime_ms, table.board()[2].tickets),
+            (
+                table.board()[2].session.runtime_ms,
+                table.board()[2].session.tickets
+            ),
             (333, 33)
         );
 
@@ -543,17 +516,15 @@ mod tests {
         table.apply(upsert(record("a", AgentState::Ended, 10, 1)));
         table.apply(upsert(record("a", AgentState::Blocked, 20, 2)));
         table.apply(upsert(record("a", AgentState::Ended, 50, 5)));
+        assert_eq!(table.board().len(), 2);
+        assert!(table.board().iter().all(|entry| entry.id == "a"));
+        assert_ne!(table.board()[0].lifetime_id, table.board()[1].lifetime_id);
+        assert_eq!(table.board()[1].final_state, Some(AgentState::Blocked));
         assert_eq!(
-            table
-                .board()
-                .iter()
-                .map(|entry| entry.id.as_str())
-                .collect::<Vec<_>>(),
-            ["a", "a:1"]
-        );
-        assert_eq!(table.board()[1].final_state, AgentState::Blocked);
-        assert_eq!(
-            (table.board()[1].runtime_ms, table.board()[1].tickets),
+            (
+                table.board()[1].session.runtime_ms,
+                table.board()[1].session.tickets
+            ),
             (50, 5)
         );
 
@@ -562,7 +533,7 @@ mod tests {
         table.apply(upsert(replay));
         assert_eq!(table.board().len(), 2);
         assert_eq!(table.board()[1].name, "replay-a");
-        assert_eq!(table.board()[1].final_state, AgentState::Blocked);
+        assert_eq!(table.board()[1].final_state, Some(AgentState::Blocked));
     }
 
     #[test]
@@ -579,11 +550,42 @@ mod tests {
         let ids = table
             .board()
             .iter()
-            .map(|entry| entry.id.as_str())
+            .map(|entry| entry.lifetime_id.as_str())
             .collect::<std::collections::HashSet<_>>();
         assert_eq!(table.board().len(), BOARD_CAP);
         assert_eq!(ids.len(), BOARD_CAP);
-        assert_eq!(table.board().last().unwrap().runtime_ms, 6);
+        assert_eq!(table.board().last().unwrap().session.runtime_ms, 6);
+    }
+
+    #[test]
+    fn a_live_snapshot_never_inherits_a_demo_cooks_final_state() {
+        let mut table = AgentTable::default();
+        for (mode, state) in [
+            (AppMode::Demo, AgentState::Blocked),
+            (AppMode::Live, AgentState::Ended),
+        ] {
+            table.apply(AgentStateEvent::Snapshot {
+                version: 1,
+                mode,
+                source_status: SourceStatus::Connected,
+                source_diagnostic: None,
+                agents: vec![record("same", state, 100, 1)],
+                workspaces: None,
+            });
+        }
+        assert_eq!(table.board()[0].final_state, Some(AgentState::Ended));
+    }
+
+    #[test]
+    fn a_retired_freezer_selection_never_matches_a_new_session() {
+        let mut table = AgentTable::default();
+        table.apply(upsert(record("a", AgentState::Ended, 1, 1)));
+        let first = table.board()[0].lifetime_id.clone();
+        for n in 0..=BOARD_CAP {
+            table.apply(upsert(record("a", AgentState::Working, n as u64, 1)));
+            table.apply(upsert(record("a", AgentState::Ended, n as u64, 1)));
+        }
+        assert!(table.board_entry(&first).is_none());
     }
 
     #[test]
@@ -633,6 +635,10 @@ mod tests {
         assert_eq!(table.scoped_agents(Some("ws-empty")).count(), 0);
         assert_eq!(table.blocked_elsewhere(Some("ws-1")), 1);
         assert_eq!(table.blocked_elsewhere(None), 0);
+        let mut unknown = record("unverified", AgentState::Blocked, 0, 0);
+        unknown.state_known = Some(false);
+        table.apply(upsert(unknown));
+        assert_eq!(table.blocked_elsewhere(Some("ws-1")), 1);
     }
 
     fn table_snapshot_duplicate_assertion(first_a: AgentRecord, last_a: AgentRecord) {

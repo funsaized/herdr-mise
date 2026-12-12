@@ -1,16 +1,18 @@
 use ratatui::{
-    layout::{Constraint, Direction, Layout, Rect},
+    buffer::CellWidth,
+    layout::{Constraint, Layout, Rect},
     style::{Modifier, Style},
-    text::{Line, Span},
+    text::Line,
     widgets::{Block, Borders, Cell, Paragraph, Row, Table, Wrap},
     Frame,
 };
 use time::{format_description::well_known::Rfc3339, macros::format_description, UtcDateTime};
+use unicode_segmentation::UnicodeSegmentation;
 
 use super::{
-    freezer_keys,
+    scene::Screen,
     state::{AgentTable, BoardEntry, BOARD_CAP},
-    theme, HitRegion, Scope,
+    theme, HitRegion, Scope, KEY_ALL, KEY_ESC_CLOSE, KEY_QUIT, KEY_SCOPE,
 };
 use crate::protocol::{AgentRecord, AgentState, AppMode, SourceDiagnostic, SourceStatus};
 
@@ -21,6 +23,17 @@ pub(super) fn sanitize_external(value: &str) -> String {
         .collect()
 }
 
+/// Skip shortcuts that do not fit so a shorter one can still be shown.
+pub(super) fn push_shortcut(line: &mut String, remaining: &mut usize, key: &str) {
+    let separator = if line.is_empty() { "" } else { " · " };
+    let size = separator.chars().count() + display_width(key);
+    if size <= *remaining {
+        line.push_str(separator);
+        line.push_str(key);
+        *remaining -= size;
+    }
+}
+
 pub(crate) fn draw_service_recap(
     frame: &mut Frame<'_>,
     table: &AgentTable,
@@ -28,67 +41,51 @@ pub(crate) fn draw_service_recap(
     now_ms: i64,
     offset: usize,
 ) -> usize {
-    let summary = if scope.id.is_none() && scope.label.is_some() {
-        table.recap().summary_missing(now_ms)
-    } else {
-        table.recap().summary(scope.id.as_deref(), now_ms)
+    let selected = scope.label.as_ref().map(|_| scope.id.as_deref());
+    let (summary, rows) = table.recap().evaluate(selected, now_ms);
+    let label = match (scope.id.as_deref(), scope.label.as_deref()) {
+        (Some(id), Some(label)) => workspace_label(
+            id,
+            label,
+            table
+                .recap_workspaces()
+                .iter()
+                .map(|workspace| workspace.label.as_str()),
+        ),
+        (None, Some(_)) => "Unavailable identity".into(),
+        _ => "All".into(),
     };
-    let label = scope.label.as_deref().map_or("All", workspace_display_name);
-    let scopes = table.recap().workspaces();
-    let duplicate = scope.id.is_some()
-        && scopes
-            .iter()
-            .filter(|workspace| {
-                workspace.id.is_some() && workspace_display_name(&workspace.label) == label
-            })
-            .count()
-            > 1;
-    let label = format!(
-        "{}{}",
-        sanitize_external(label),
-        if duplicate {
-            format!(
-                " ({})",
-                scopes
-                    .iter()
-                    .position(|workspace| workspace.id.as_deref() == scope.id.as_deref())
-                    .map_or(0, |index| index + 1)
-            )
-        } else {
-            String::new()
-        }
-    );
-    let wait = |value: Option<f64>| {
-        value.map_or_else(
-            || "Unavailable".into(),
-            |ms| format_duration(ms.max(0.0) as u64),
-        )
-    };
-    let mut lines = vec![
-        status_title(&table.mode()).into(),
-        source_condition(
-            table.mode(),
+    let area = frame.area();
+    let width = area.width.saturating_sub(2).max(1) as usize;
+    let title = status_title(&table.mode(), table.source_status());
+    let mut lines = vec![format!(
+        "{title} · {}",
+        compact_text(&label, width.saturating_sub(display_width(title) + 3))
+    )];
+    if table.mode() != AppMode::Live || table.disconnected() || table.agents().next().is_none() {
+        lines.push(source_condition(
+            &table.mode(),
             table.source_status(),
             table.source_diagnostic(),
             table.agents().count(),
-        ),
-        format!("Scope: {label}"),
+        ));
+    }
+    let wait = |value: Option<u64>| value.map_or_else(|| "—".into(), format_duration);
+    let median = |ms: Option<f64>| wait(ms.map(|value| value as u64));
+    lines.extend([
         format!(
             "Observed time blocked: {}",
             format_duration(summary.blocked_ms)
         ),
-        "Commonly awaits human attention".into(),
-        "Cause unverified".into(),
+        "Across cooks · Cause unverified".into(),
         format!(
-            "Working {} · Median wait {} · Worst {}",
+            "Working {} · Median {} · Worst {}",
             format_duration(summary.working_ms),
-            wait(summary.median_wait_ms),
-            summary
-                .worst_wait_ms
-                .map_or_else(|| "Unavailable".into(), format_duration)
+            median(summary.median_wait_ms),
+            wait(summary.worst_wait_ms),
         ),
         format!(
-            "Blocked {} · Plated {} · 86'd {}",
+            "Waits {} · Plated {} · 86'd {}",
             summary.blocked_occurrences, summary.plated_count, summary.ended_count
         ),
         format!(
@@ -98,76 +95,84 @@ pub(crate) fn draw_service_recap(
                 .and_then(format_recap_start)
                 .unwrap_or_else(|| "Unavailable".into())
         ),
-        if summary.partial {
-            "Partial / provisional"
-        } else {
-            "Observed"
-        }
-        .into(),
-        "R return · w scope · a all · Up/Down scroll · q quit · Esc return".into(),
-        "Agent · Working · Blocked · Median / Worst · B / P / 86".into(),
-    ];
+    ]);
+    if summary.partial {
+        lines.push("Partial / provisional".into());
+    }
     if summary.interrupted {
         lines.push("Interrupted gap".into());
     }
     if summary.truncated {
         lines.push("Retained window truncated".into());
     }
-    let rows = if scope.id.is_none() && scope.label.is_some() {
-        table.recap().rows_missing(now_ms)
-    } else {
-        table.recap().rows(scope.id.as_deref(), now_ms)
-    };
-    let area = frame.area();
-    let inner_width = area.width.saturating_sub(2).max(1) as usize;
-    let available = area.height.saturating_sub(lines.len() as u16 + 2) as usize;
-    let rendered_rows = rows
+
+    // Leave room for at least two scrollable lines. Use named values when
+    // even the table heading would scroll off the screen.
+    let available = area.height.saturating_sub(2) as usize;
+    let mut lines: Vec<_> = lines
         .iter()
-        .flat_map(|row| {
-            let name = sanitize_external(&row.name);
-            let id = sanitize_external(&row.id);
-            let stats = &row.summary;
-            if area.width < 80 {
-                let name = compact_text(&name, (inner_width / 2).max(1));
-                let mut rendered = wrap_text(&format!("{name} · {id}"), inner_width);
-                rendered.push(format!(
-                    "{}Blocked {}",
-                    if stats.partial { "Partial · " } else { "" },
-                    format_duration(stats.blocked_ms)
-                ));
-                rendered
-            } else {
-                let detail = format!(
-                    "{} · {} · {} · {} / {} · {} / {} / {}{}",
-                    id,
-                    format_duration(stats.working_ms),
-                    format_duration(stats.blocked_ms),
-                    wait(stats.median_wait_ms),
-                    stats
-                        .worst_wait_ms
-                        .map_or_else(|| "Unavailable".into(), format_duration),
-                    stats.blocked_occurrences,
-                    stats.plated_count,
-                    stats.ended_count,
-                    if stats.partial { " · partial" } else { "" }
-                );
-                let budget = inner_width.saturating_sub(display_width(&detail) + 3);
-                let budget = if budget == 0 { inner_width / 2 } else { budget };
-                wrap_text(
-                    &format!("{} · {detail}", compact_text(&name, budget)),
-                    inner_width,
-                )
-            }
-        })
-        .collect::<Vec<_>>();
+        .flat_map(|line| wrap_text(line, width))
+        .collect();
+    let columns = " Blocked  Working   Median    Worst  Waits Plated  86'd";
+    let name_width = width.saturating_sub(columns.len());
+    let wide = name_width >= 20 && lines.len() + 3 <= available;
+    if wide {
+        lines.push(format!("{:<name_width$}{columns}", "Cook · ID"));
+    }
+    let pinned = lines.len().min(available.saturating_sub(2).max(1));
+    let mut rendered_rows = lines.split_off(pinned);
+    let available = available.saturating_sub(pinned);
+    let mixed = rows.iter().any(|row| !row.summary.partial);
+    for row in rows {
+        let name = sanitize_external(&row.name);
+        let id = sanitize_external(&row.id);
+        let stats = row.summary;
+        let partial = if mixed && stats.partial {
+            " · partial"
+        } else {
+            ""
+        };
+        let blocked = format_duration(stats.blocked_ms);
+        let working = format_duration(stats.working_ms);
+        let (budget, detail) = if wide {
+            let budget = name_width.saturating_sub(display_width(&id) + 3 + display_width(partial));
+            let detail = format!(
+                "{blocked:>8} {working:>8} {:>8} {:>8} {:>6} {:>6} {:>5}",
+                median(stats.median_wait_ms),
+                wait(stats.worst_wait_ms),
+                stats.blocked_occurrences,
+                stats.plated_count,
+                stats.ended_count
+            );
+            (if budget == 0 { name_width / 2 } else { budget }, detail)
+        } else {
+            (width / 2, format!("Blocked {blocked} · Working {working}"))
+        };
+        let name = compact_text(&name, budget.max(1));
+        let identity = format!("{name} · {id}{partial}");
+        let room = width.saturating_sub(display_width(&identity));
+        let detail = detail.trim_start();
+        if detail.chars().count() < room {
+            rendered_rows.push(format!("{identity}{detail:>room$}"));
+        } else {
+            rendered_rows.extend(wrap_text(&identity, width));
+            rendered_rows.extend(wrap_text(&format!("{detail:>width$}"), width));
+        }
+    }
     // Scroll rendered lines, not agents: a single identity can exceed the viewport.
     let offset = offset.min(rendered_rows.len().saturating_sub(available.max(1)));
     lines.extend(rendered_rows.into_iter().skip(offset).take(available));
     let text = lines.into_iter().map(Line::from).collect::<Vec<_>>();
+    let mut footer = String::new();
+    let mut remaining = width;
+    for key in [KEY_ESC_CLOSE, "↑↓ scroll", KEY_SCOPE, KEY_ALL, KEY_QUIT] {
+        push_shortcut(&mut footer, &mut remaining, key);
+    }
     frame.render_widget(
         Paragraph::new(text).block(
             Block::default()
                 .title(" SERVICE RECAP ")
+                .title_bottom(footer)
                 .borders(Borders::ALL),
         ),
         frame.area(),
@@ -177,13 +182,8 @@ pub(crate) fn draw_service_recap(
 
 fn format_recap_start(ms: i64) -> Option<String> {
     let timestamp = UtcDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000).ok()?;
-    let format = if timestamp.millisecond() == 0 {
-        format_description!("[year]-[month]-[day]T[hour]:[minute]:[second]+00:00")
-    } else {
-        format_description!(
-            "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]+00:00"
-        )
-    };
+    let format =
+        format_description!("[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z");
     timestamp.format(format).ok()
 }
 
@@ -249,7 +249,7 @@ mod recap_view_tests {
                 .collect::<String>();
             assert!(text.contains("Observed time blocked"));
             assert!(text.contains("Cause unverified"));
-            assert!(text.contains("Started 1970-01-01T00:00:01.250"));
+            assert!(text.contains("Started 1970-01-01T00:00:01.250Z"), "{text}");
             assert!(text.contains("Partial / provisional"));
             assert!(!text.contains("secret"));
             assert!(!text.contains("\n"));
@@ -345,14 +345,7 @@ mod recap_view_tests {
                 .iter()
                 .map(|cell| cell.symbol())
                 .collect::<String>();
-            let ordinal = duplicate
-                .recap()
-                .workspaces()
-                .iter()
-                .position(|workspace| workspace.id.as_deref() == Some(id))
-                .unwrap()
-                + 1;
-            assert!(text.contains(&format!("pantry ({ordinal})")), "{text}");
+            assert!(text.contains(&format!("pantry ({id})")), "{text}");
             assert!(text.contains(expected), "{text}");
             assert!(
                 !text.contains(if id == "pantry-a" { "second" } else { "first" }),
@@ -393,6 +386,7 @@ mod recap_view_tests {
             assert!(demo.contains("DEMO SERVICE"));
             assert!(demo.contains("Mock feed"));
             assert!(demo.contains("Nothing here is real"));
+            assert!(demo.contains("Herdr socket unavailable"), "{demo}");
             let failed = render_status(AppMode::Live, SourceStatus::Timeout, None, width);
             assert!(failed.contains("Herdr did not respond in time"));
         }
@@ -508,21 +502,66 @@ mod recap_view_tests {
                 .filter(|character| !character.is_whitespace())
                 .collect::<String>()
         };
+        for width in 20..=80 {
+            let lines = render_rows(&table, width, 12, 0);
+            let footer = lines.last().unwrap().trim_matches(['─', ' ']);
+            assert!(footer.contains("Esc"), "{width}: {footer}");
+            for key in footer.split(" · ") {
+                assert!(
+                    matches!(
+                        key,
+                        "↑↓ scroll" | "Esc close" | "w scope" | "a all" | "q quit"
+                    ),
+                    "{width}: {footer}"
+                );
+            }
+        }
+        // A short pane must not spend its entire height on recap headings.
+        let compact = flatten(&render_rows(&table, 50, 12, 0));
+        assert!(compact.contains("dup00"), "{compact}");
+        assert!(
+            compact.contains("Blocked") || compact.contains("blocked"),
+            "{compact}"
+        );
+        let last = flatten(&render_rows(&table, 50, 12, usize::MAX));
+        assert!(last.contains("dup04"), "{last}");
+        let mut short_table = AgentTable::default();
+        let short = ["28", "32", "38"].map(|id| AgentRecord {
+            name: "Codex".into(),
+            ..record(id, AgentState::Blocked)
+        });
+        short_table.apply_at(snapshot(short.into()), 1_000);
+        let short = render_rows(&short_table, 50, 12, 0);
+        for id in ["28", "32", "38"] {
+            assert!(
+                short
+                    .iter()
+                    .any(|line| line.contains(&format!("Codex · {id}"))
+                        && line.contains("Blocked 1s")
+                        && line.contains("Working 0s")),
+                "{short:?}"
+            );
+        }
         let sanitized_name = "sharedname-that-wraps-across-lines";
-        let wide = flatten(&render_rows(&table, 100, 18, 0));
+        // The full roster fits at the old height. Exercise scrolling with
+        // only four content lines remaining below the compact summary.
+        let all = render_rows(&table, 100, 18, 0);
+        assert!(flatten(&all).contains("dup04"));
+        assert!(flatten(&all).contains("dup00"));
+        let wide = flatten(&render_rows(&table, 100, 14, 0));
         for id in ["dup00", "dup01", "dup02", "dup03"] {
             assert!(wide.contains(id), "missing {id}: {wide}");
         }
         assert!(!wide.contains("dup04"), "{wide}");
         assert!(wide.contains(sanitized_name), "{wide}");
-        let wide_scrolled = flatten(&render_rows(&table, 100, 18, 2));
+        let wide_scrolled = flatten(&render_rows(&table, 100, 14, 2));
         assert!(!wide_scrolled.contains("dup00"), "{wide_scrolled}");
         assert!(wide_scrolled.contains("dup04"), "{wide_scrolled}");
-        let narrow = flatten(&render_rows(&table, 40, 18, 0));
+        let narrow = flatten(&render_rows(&table, 40, 13, 0));
         assert!(narrow.contains("dup00"), "{narrow}");
         assert!(narrow.contains("dup01"), "{narrow}");
         assert!(!narrow.contains("dup02"), "{narrow}");
-        let narrow_scrolled = flatten(&render_rows(&table, 40, 18, 1));
+        let narrow_scrolled = flatten(&render_rows(&table, 40, 13, 1));
         assert!(narrow_scrolled.contains("dup01"), "{narrow_scrolled}");
         assert!(!narrow_scrolled.contains("dup00"), "{narrow_scrolled}");
 
@@ -539,8 +578,20 @@ mod recap_view_tests {
             );
             assert!(!rendered.contains('\u{1b}'), "width {width}: {rendered}");
         }
+        // Wrapped IDs get their own lines. Values stay under the same headings.
+        let wide = render_rows(&long_table, 100, 30, 0);
+        let heading = wide
+            .iter()
+            .find(|line| line.starts_with("Cook · ID"))
+            .unwrap();
+        let column_end = heading.find("Blocked").unwrap() + "Blocked".len();
+        assert!(
+            wide.iter()
+                .any(|line| line.get(..column_end).is_some_and(|s| s.trim() == "1s")),
+            "{wide:?}"
+        );
         // A row taller than the viewport still shows its head instead of vanishing.
-        let cramped = flatten(&render_rows(&long_table, 40, 18, 0));
+        let cramped = flatten(&render_rows(&long_table, 40, 13, 0));
         assert!(cramped.contains(&sanitized_long_id[..24]), "{cramped}");
         let full_rows = render_rows(&long_table, 40, 30, 0);
         let observation_start = full_rows
@@ -555,7 +606,7 @@ mod recap_view_tests {
         let mut inspected = Vec::new();
         let last_offset = expected_lines.len().saturating_sub(4);
         for offset in 0..=8 {
-            let rows = render_rows(&long_table, 40, 18, offset);
+            let rows = render_rows(&long_table, 40, 13, offset);
             let visible = &rows[observation_start..rows.len() - 1];
             assert!(
                 visible.iter().any(|line| !line.is_empty()),
@@ -582,10 +633,10 @@ mod recap_view_tests {
             "{inspected:?}"
         );
         assert_eq!(
-            render_rows(&long_table, 40, 18, 8),
-            render_rows(&long_table, 40, 18, usize::MAX)
+            render_rows(&long_table, 40, 13, 8),
+            render_rows(&long_table, 40, 13, usize::MAX)
         );
-        let mut terminal = Terminal::new(TestBackend::new(40, 18)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(40, 13)).unwrap();
         let mut offset = usize::MAX;
         terminal
             .draw(|frame| {
@@ -606,10 +657,10 @@ mod recap_view_tests {
             .unwrap();
         assert_eq!(offset, last_offset.saturating_sub(1));
         for rows in [
-            render_rows(&table, 100, 18, 0),
-            render_rows(&table, 100, 18, 2),
-            render_rows(&table, 40, 18, 0),
-            render_rows(&table, 40, 18, 1),
+            render_rows(&table, 100, 14, 0),
+            render_rows(&table, 100, 14, 2),
+            render_rows(&table, 40, 13, 0),
+            render_rows(&table, 40, 13, 1),
             render_rows(&long_table, 100, 30, 0),
             render_rows(&long_table, 40, 30, 0),
         ] {
@@ -623,9 +674,6 @@ mod recap_view_tests {
         }
     }
 }
-
-#[cfg(test)]
-use ratatui::buffer::CellDiffOption;
 
 pub(super) fn workspace_display_name(workspace: &str) -> &str {
     let value = workspace.trim();
@@ -643,19 +691,18 @@ pub(super) fn workspace_display_name(workspace: &str) -> &str {
         .unwrap_or("Unavailable")
 }
 
-fn short_workspace_id(id: &str) -> String {
-    let compact = id
-        .chars()
-        .filter(|character| character.is_ascii_alphanumeric())
-        .collect::<String>();
-    compact
-        .chars()
-        .rev()
-        .take(6)
-        .collect::<String>()
-        .chars()
-        .rev()
-        .collect()
+fn workspace_label<'a>(id: &str, label: &str, others: impl Iterator<Item = &'a str>) -> String {
+    let name = workspace_display_name(label);
+    let duplicate = matches!(name, "All" | "Unavailable identity")
+        || others
+            .filter(|other| workspace_display_name(other) == name)
+            .nth(1)
+            .is_some();
+    if duplicate {
+        format!("{} ({})", sanitize_external(name), sanitize_external(id))
+    } else {
+        sanitize_external(name)
+    }
 }
 
 fn available(value: Option<&str>) -> String {
@@ -665,31 +712,28 @@ fn available(value: Option<&str>) -> String {
         .unwrap_or_else(|| "Unavailable".into())
 }
 
+/// Measure the same whole symbols and cells as ratatui, including joined emoji.
 pub(super) fn display_width(value: &str) -> usize {
-    Line::from(value).width()
+    value
+        .graphemes(true)
+        .map(|g| usize::from(g.cell_width()))
+        .sum()
 }
 
-fn take_width(value: &str, max_width: usize, from_end: bool) -> String {
-    let mut width = 0_usize;
-    let mut characters = value.chars().collect::<Vec<_>>();
+pub(super) fn take_width(value: &str, max_width: usize, from_end: bool) -> &str {
+    let mut width = 0;
+    let fits = |symbol: &&str| {
+        width += usize::from(symbol.cell_width());
+        width <= max_width
+    };
+    let symbols = value.graphemes(true);
     if from_end {
-        characters.reverse();
+        let bytes: usize = symbols.rev().take_while(fits).map(str::len).sum();
+        &value[value.len() - bytes..]
+    } else {
+        let bytes: usize = symbols.take_while(fits).map(str::len).sum();
+        &value[..bytes]
     }
-    let mut kept = characters
-        .into_iter()
-        .take_while(|character| {
-            let character_width = display_width(&character.to_string());
-            if width.saturating_add(character_width) > max_width {
-                return false;
-            }
-            width += character_width;
-            true
-        })
-        .collect::<Vec<_>>();
-    if from_end {
-        kept.reverse();
-    }
-    kept.into_iter().collect()
 }
 
 fn compact_text(value: &str, max_width: usize) -> String {
@@ -697,7 +741,7 @@ fn compact_text(value: &str, max_width: usize) -> String {
         return value.into();
     }
     if max_width <= 1 {
-        return take_width(value, max_width, true);
+        return take_width(value, max_width, true).into();
     }
     let content_width = max_width - 1;
     let head_width = content_width / 2;
@@ -713,48 +757,17 @@ fn wrap_text(value: &str, width: usize) -> Vec<String> {
     let mut lines = Vec::new();
     let mut current = String::new();
     let mut used = 0_usize;
-    for character in value.chars() {
-        let character_width = display_width(&character.to_string());
-        if used > 0 && used.saturating_add(character_width) > width {
+    for symbol in value.graphemes(true) {
+        let cells = usize::from(symbol.cell_width());
+        if used > 0 && used + cells > width {
             lines.push(std::mem::take(&mut current));
             used = 0;
         }
-        current.push(character);
-        used = used.saturating_add(character_width);
+        current.push_str(symbol);
+        used += cells;
     }
     lines.push(current);
     lines
-}
-
-fn station_suffix(agent: &AgentRecord, agents: &[&AgentRecord], max_width: usize) -> String {
-    let key = format!(
-        "{}\0{}",
-        sanitize_external(&agent.name).to_uppercase(),
-        sanitize_external(workspace_display_name(&agent.workspace)).to_uppercase()
-    );
-    let colliding = agents
-        .iter()
-        .filter(|candidate| {
-            format!(
-                "{}\0{}",
-                sanitize_external(&candidate.name).to_uppercase(),
-                sanitize_external(workspace_display_name(&candidate.workspace)).to_uppercase()
-            ) == key
-        })
-        .count()
-        > 1;
-    if colliding {
-        let identity = sanitize_external(agent.pane_id.as_deref().unwrap_or(&agent.id));
-        if display_width(&identity).saturating_add(3) <= max_width {
-            return format!(" · {identity}");
-        }
-        if max_width <= 3 {
-            return take_width(&identity, max_width, true);
-        }
-        format!(" · {}", compact_text(&identity, max_width - 3))
-    } else {
-        String::new()
-    }
 }
 
 pub(super) fn station_display_name(
@@ -763,23 +776,34 @@ pub(super) fn station_display_name(
     max_width: usize,
 ) -> String {
     let name = sanitize_external(&agent.name);
-    let name_key = name.to_uppercase();
-    let duplicate_name = agents
+    let key = name.to_uppercase();
+    let mut peers = agents
         .iter()
-        .filter(|candidate| sanitize_external(&candidate.name).to_uppercase() == name_key)
-        .count()
-        > 1;
-    let base = if duplicate_name {
-        format!(
-            "{name} · {}",
-            sanitize_external(workspace_display_name(&agent.workspace))
-        )
-    } else {
-        name
-    };
-    let suffix = station_suffix(agent, agents, max_width.saturating_sub(1));
-    let available = max_width.saturating_sub(display_width(&suffix));
-    format!("{}{suffix}", compact_text(&base, available))
+        .filter(|other| {
+            other.id != agent.id && sanitize_external(&other.name).to_uppercase() == key
+        })
+        .peekable();
+    if peers.peek().is_none() {
+        return compact_text(&name, max_width);
+    }
+
+    let workspace = |a: &AgentRecord| sanitize_external(workspace_display_name(&a.workspace));
+    let label = workspace(agent);
+    let base = format!("{name} · {label}");
+    let key = label.to_uppercase();
+    if !peers.any(|other| workspace(other).to_uppercase() == key) {
+        return compact_text(&base, max_width);
+    }
+
+    // If names still collide, the pane is more useful than fragments of both labels.
+    let pane = sanitize_external(agent.pane_id.as_deref().unwrap_or(&agent.id));
+    let suffix_width = 3 + display_width(&pane);
+    for label in [base, name] {
+        if display_width(&label) + suffix_width <= max_width {
+            return format!("{label} · {pane}");
+        }
+    }
+    compact_text(&pane, max_width)
 }
 
 pub(super) fn freezer_inspect_paragraph(
@@ -787,28 +811,20 @@ pub(super) fn freezer_inspect_paragraph(
     ordinal: usize,
     total: usize,
 ) -> Paragraph<'static> {
-    let tickets = board_tickets(entry);
+    let tickets = entry.session.tickets_text();
     Paragraph::new(vec![
         Line::from(format!("Retained session: {ordinal} of {total}")),
         Line::from(format!(
             "{} · {}",
             sanitize_external(&entry.name),
-            state_label(&entry.final_state)
+            entry.final_state.as_ref().map_or("UNKNOWN", state_label)
         )),
         Line::from(format!(
             "Mise runtime: {} · Tickets: {tickets}",
-            format_duration(entry.runtime_ms)
+            format_duration(entry.session.runtime_ms)
         )),
     ])
     .wrap(Wrap { trim: false })
-}
-
-fn board_tickets(entry: &BoardEntry) -> String {
-    if entry.tickets_available.unwrap_or(entry.tickets > 0) {
-        entry.tickets.to_string()
-    } else {
-        "Unavailable".into()
-    }
 }
 
 pub(super) fn freezer_inspect_height(
@@ -834,36 +850,54 @@ pub(super) fn format_duration(milliseconds: u64) -> String {
     }
 }
 
-pub(super) fn service_line(table: &AgentTable, now: UtcDateTime, scope: Option<&str>) -> String {
-    let summary = table.service_summary_scoped(scope);
-    let oldest = table
-        .blocked_agents()
+pub(super) fn elapsed_ms(agent: &AgentRecord, now: UtcDateTime) -> Option<u64> {
+    let entered = UtcDateTime::parse(&agent.state_entered_at, &Rfc3339).ok()?;
+    Some((now - entered).whole_milliseconds().max(0) as u64)
+}
+
+pub(super) fn service_lines(screen: &Screen<'_>) -> (String, String) {
+    let table = screen.table;
+    let scope = screen.navigation.scope.id.as_deref();
+    if table.disconnected() {
+        return ("Last known state · retrying".into(), String::new());
+    }
+    let summary = table.service_summary(scope);
+    let attention = if let Some(oldest) = summary.blocked.first() {
+        let name = compact_text(&sanitize_external(&oldest.name), 16);
+        let pane = oldest
+            .pane_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .map(|id| format!(" · {}", compact_text(&sanitize_external(id), 20)))
+            .unwrap_or_default();
+        let age = elapsed_ms(oldest, screen.now).map_or_else(|| "—".into(), format_duration);
+        format!("{} blocked · {name}{pane} · {age}", summary.blocked.len())
+    } else if table.blocked_elsewhere(scope) > 0 {
+        "a all · b next blocked".into()
+    } else {
+        String::new()
+    };
+    let counts = [
+        (summary.working, "working"),
+        (summary.idle, "idle"),
+        (summary.plated, "plated"),
+        (summary.unknown, "unknown"),
+    ]
+    .into_iter()
+    .filter(|(count, _)| *count > 0)
+    .map(|(count, label)| format!("{count} {label}"))
+    .collect::<Vec<_>>()
+    .join(" · ");
+    (attention, counts)
+}
+
+pub(super) fn service_line(screen: &Screen<'_>) -> String {
+    let (attention, counts) = service_lines(screen);
+    [attention, counts]
         .into_iter()
-        .find(|agent| scope.is_none_or(|id| agent.workspace_id.as_deref() == Some(id)))
-        .map_or_else(
-            || "None".into(),
-            |agent| {
-                let milliseconds = UtcDateTime::parse(&agent.state_entered_at, &Rfc3339)
-                    .ok()
-                    .map(|entered| (now - entered).whole_milliseconds().max(0) as u64)
-                    .unwrap_or(0);
-                format!(
-                    "{} {}",
-                    sanitize_external(&agent.name),
-                    format_duration(milliseconds)
-                )
-            },
-        );
-    format!(
-        "OBSERVED W {} · B {} · P {} · U {} · SHOWN {}/{} · HIDDEN {} · OLDEST BLOCKED {oldest}",
-        summary.working,
-        summary.blocked,
-        summary.plated,
-        summary.unknown,
-        summary.visible,
-        summary.visible + summary.hidden_done,
-        summary.hidden_done,
-    )
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 fn state_label(state: &AgentState) -> &'static str {
@@ -877,11 +911,9 @@ fn state_label(state: &AgentState) -> &'static str {
 }
 
 fn record_state_label(agent: &AgentRecord) -> &'static str {
-    if agent.state_known == Some(false) {
-        "UNKNOWN / AT PREP"
-    } else {
-        state_label(&agent.state)
-    }
+    agent
+        .observed_state()
+        .map_or("UNKNOWN / AT PREP", state_label)
 }
 
 fn source_status_text(status: &SourceStatus) -> &'static str {
@@ -894,54 +926,35 @@ fn source_status_text(status: &SourceStatus) -> &'static str {
     }
 }
 
-fn status_title(mode: &AppMode) -> &'static str {
-    if *mode == AppMode::Live {
-        "MISE — LIVE"
-    } else {
-        "MISE — DEMO SERVICE"
+fn status_title(mode: &AppMode, status: &SourceStatus) -> &'static str {
+    match mode {
+        AppMode::Demo => "MISE — DEMO SERVICE",
+        AppMode::Live if *status == SourceStatus::Connected => "MISE — LIVE",
+        AppMode::Live => "MISE — DISCONNECTED",
     }
 }
 
-pub(crate) fn status_lines(
+fn status_lines(
     mode: AppMode,
     source_status: &SourceStatus,
-    _diagnostic: Option<&SourceDiagnostic>,
     agent_count: usize,
 ) -> (String, String) {
-    let title = status_title(&mode);
-    if mode == AppMode::Live && source_status == &SourceStatus::Connected && agent_count == 0 {
-        return (
-            title.into(),
-            "Waiting for agents — start one in herdr · ? help".into(),
-        );
+    let title = status_title(&mode, source_status);
+    let mut status = source_condition(&mode, source_status, None, agent_count);
+    if let Some(step) = recovery_step(source_status) {
+        status.push_str(&format!(" · {step} · ? help"));
+    } else if mode == AppMode::Live && agent_count == 0 {
+        status.push_str(" · ? help");
     }
-    let condition = source_status_text(source_status);
-    let status = if mode == AppMode::Demo {
-        format!("Mock feed — Nothing here is real. {condition}")
-    } else {
-        condition.into()
-    };
-    let status = match recovery_step(source_status) {
-        Some(step) => format!("{status} · {step} · ? help"),
-        None => status,
-    };
     (title.into(), status)
 }
 
-/// Full factual source condition for surfaces without a help overlay (the
-/// service recap). The concise status line drops detail that help carries.
-fn source_condition(
-    mode: AppMode,
-    source_status: &SourceStatus,
-    diagnostic: Option<&SourceDiagnostic>,
-    agent_count: usize,
-) -> String {
-    if mode == AppMode::Live && source_status == &SourceStatus::Connected && agent_count == 0 {
-        return "Waiting for agents — start one in herdr".into();
-    }
-    let detail = match (source_status, diagnostic) {
-        (SourceStatus::UnsupportedProtocol, Some(diagnostic)) => format!(
-            " — observed {}; supported: {}; {}",
+fn diagnostic_text(status: &SourceStatus, diagnostic: Option<&SourceDiagnostic>) -> Option<String> {
+    let diagnostic = diagnostic?;
+    let action = sanitize_external(&diagnostic.next_action);
+    match status {
+        SourceStatus::UnsupportedProtocol => Some(format!(
+            "observed {}; supported: {}; {action}",
             diagnostic.observed_protocol,
             diagnostic
                 .supported_protocols
@@ -949,15 +962,27 @@ fn source_condition(
                 .map(u64::to_string)
                 .collect::<Vec<_>>()
                 .join(", "),
-            sanitize_external(&diagnostic.next_action)
-        ),
-        (SourceStatus::IncompatibleResponse, Some(diagnostic)) => {
-            format!(" — {}", sanitize_external(&diagnostic.next_action))
-        }
-        _ => String::new(),
-    };
-    let condition = format!("{}{}", source_status_text(source_status), detail);
-    if mode == AppMode::Demo {
+        )),
+        SourceStatus::IncompatibleResponse => Some(action),
+        _ => None,
+    }
+}
+
+/// Full factual source condition for surfaces without a help overlay (the
+/// service recap). The concise status line drops detail that help carries.
+fn source_condition(
+    mode: &AppMode,
+    source_status: &SourceStatus,
+    diagnostic: Option<&SourceDiagnostic>,
+    agent_count: usize,
+) -> String {
+    if *mode == AppMode::Live && source_status == &SourceStatus::Connected && agent_count == 0 {
+        return "Waiting for agents — start one in herdr".into();
+    }
+    let status = source_status_text(source_status);
+    let condition = diagnostic_text(source_status, diagnostic)
+        .map_or_else(|| status.into(), |detail| format!("{status} — {detail}"));
+    if *mode == AppMode::Demo {
         format!("Mock feed — Nothing here is real. {condition}")
     } else {
         condition
@@ -986,51 +1011,40 @@ pub(crate) fn source_help_lines(
     source_status: &SourceStatus,
     diagnostic: Option<&SourceDiagnostic>,
 ) -> Vec<String> {
-    match source_status {
-        SourceStatus::Connected => vec!["Source: Connected to Herdr".into()],
-        SourceStatus::UnavailableSocket => vec![
-            "Source: Herdr socket unavailable".into(),
+    let source = format!("Source: {}", source_status_text(source_status));
+    let fallback = match source_status {
+        SourceStatus::Connected => return vec![source],
+        SourceStatus::UnavailableSocket => {
             "Start Herdr. If you set HERDR_SOCKET_PATH, unset it or point it at the running socket."
-                .into(),
-            DIAGNOSTIC_ADVICE.into(),
-        ],
-        SourceStatus::Timeout => vec![
-            "Source: Herdr did not respond in time".into(),
-            "Confirm Herdr is running and responding, then retry.".into(),
-            DIAGNOSTIC_ADVICE.into(),
-        ],
+        }
+        SourceStatus::Timeout => "Confirm Herdr is running and responding, then retry.",
         SourceStatus::UnsupportedProtocol => {
-            let mut lines = vec!["Source: Herdr protocol is unsupported".into()];
-            lines.push(match diagnostic {
-                Some(diagnostic) => format!(
-                    "observed {}; supported: {}; {}.",
-                    diagnostic.observed_protocol,
-                    diagnostic
-                        .supported_protocols
-                        .iter()
-                        .map(u64::to_string)
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                    sanitize_external(&diagnostic.next_action)
-                ),
-                None => "Upgrade or downgrade Herdr to a supported release, then retry.".into(),
-            });
-            lines.push(DIAGNOSTIC_ADVICE.into());
-            lines
+            "Upgrade or downgrade Herdr to a supported release, then retry."
         }
         SourceStatus::IncompatibleResponse => {
-            let mut lines = vec!["Source: Herdr returned an incompatible response".into()];
-            lines.push(match diagnostic {
-                Some(diagnostic) => format!("{}.", sanitize_external(&diagnostic.next_action)),
-                None => "Check terminal identities and Herdr configuration, then retry.".into(),
-            });
-            lines.push(DIAGNOSTIC_ADVICE.into());
-            lines
+            "Check terminal identities and Herdr configuration, then retry."
         }
+    };
+    let advice = diagnostic_text(source_status, diagnostic)
+        .map_or_else(|| fallback.into(), |detail| format!("{detail}."));
+    vec![source, advice, DIAGNOSTIC_ADVICE.into()]
+}
+
+pub(super) fn scoped_header(table: &AgentTable, scope: &Scope) -> (String, String) {
+    let (title, status) = status_lines(table.mode(), table.source_status(), table.agents().count());
+    let workspace = scope_summary(table, scope);
+    if scope.id.is_some()
+        && table.mode() == AppMode::Live
+        && !table.disconnected()
+        && table.agents().next().is_some()
+    {
+        (title, workspace)
+    } else {
+        (title, format!("{status} · {workspace}"))
     }
 }
 
-pub(crate) fn scope_summary(table: &AgentTable, scope: &Scope) -> String {
+fn scope_summary(table: &AgentTable, scope: &Scope) -> String {
     let Some(id) = scope.id.as_deref() else {
         return "Workspace: All".into();
     };
@@ -1040,20 +1054,12 @@ pub(crate) fn scope_summary(table: &AgentTable, scope: &Scope) -> String {
         .or(scope.label.as_deref())
         .filter(|label| !label.trim().is_empty())
         .unwrap_or(id);
-    let display_label = workspace_display_name(label);
-    let duplicate = current.is_some()
-        && table
-            .workspaces()
-            .iter()
-            .filter(|workspace| workspace_display_name(&workspace.label) == display_label)
-            .count()
-            > 1;
-    let suffix = duplicate.then(|| format!(" ({})", short_workspace_id(id)));
-    let mut summary = format!(
-        "Workspace: {}{}",
-        sanitize_external(display_label),
-        suffix.as_deref().unwrap_or_default()
+    let name = workspace_label(
+        id,
+        label,
+        table.workspaces().iter().map(|w| w.label.as_str()),
     );
+    let mut summary = format!("Workspace: {}", compact_text(&name, 40));
     if current.is_none() {
         summary.push_str(" (unavailable)");
     } else if table.scoped_agents(Some(id)).next().is_none() {
@@ -1066,94 +1072,9 @@ pub(crate) fn scope_summary(table: &AgentTable, scope: &Scope) -> String {
     summary
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct TableWindow {
-    pub(crate) offset: usize,
-    pub(crate) end: usize,
-}
-
-struct FallbackLayout {
-    areas: Vec<Rect>,
-    window: TableWindow,
-}
-
-fn table_window(
-    area: Rect,
-    table: &AgentTable,
-    agents: &[&AgentRecord],
-    selected_id: Option<&str>,
-    requested_offset: usize,
-    header_content_height: u16,
-) -> FallbackLayout {
-    let compact = area.height < 20;
-    let agent_count = agents.len();
-    let baseline_height = if compact { 2 } else { 4 };
-    let header_height = baseline_height.max(header_content_height + u16::from(!compact));
-    let table_height = u16::try_from(agent_count)
-        .unwrap_or(u16::MAX)
-        .saturating_add(3);
-    let selected_index = selected_id.and_then(|id| agents.iter().position(|agent| agent.id == id));
-    let board_height = u16::try_from(table.board().len().min(3))
-        .unwrap_or(3)
-        .saturating_add(2);
-    let constraints = vec![
-        Constraint::Length(header_height),
-        Constraint::Length(table_height),
-        Constraint::Length(board_height),
-        Constraint::Min(0),
-        Constraint::Length(1),
-    ];
-    let areas = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints(constraints)
-        .split(area)
-        .to_vec();
-    let capacity = usize::from(areas[1].height.saturating_sub(3));
-    FallbackLayout {
-        areas,
-        window: window_for(agent_count, capacity, selected_index, requested_offset),
-    }
-}
-
-fn window_for(
-    agent_count: usize,
-    capacity: usize,
-    selected_index: Option<usize>,
-    requested_offset: usize,
-) -> TableWindow {
-    let mut offset = requested_offset.min(agent_count.saturating_sub(capacity));
-    if let Some(index) = selected_index {
-        if index < offset {
-            offset = index;
-        } else if index >= offset.saturating_add(capacity) {
-            offset = index.saturating_add(1).saturating_sub(capacity);
-        }
-    }
-    TableWindow {
-        offset,
-        end: offset.saturating_add(capacity).min(agent_count),
-    }
-}
-
-pub(crate) fn stats_table_window(
-    area: Rect,
-    agents: &[&AgentRecord],
-    selected_id: Option<&str>,
-    requested_offset: usize,
-) -> TableWindow {
-    window_for(
-        agents.len(),
-        usize::from(area.height.saturating_sub(3)),
-        selected_id.and_then(|id| agents.iter().position(|agent| agent.id == id)),
-        requested_offset,
-    )
-}
-
-fn stats_hit_regions(area: Rect, agents: &[&AgentRecord], window: TableWindow) -> Vec<HitRegion> {
-    agents
+fn stats_hit_regions(area: Rect, visible: &[&AgentRecord]) -> Vec<HitRegion> {
+    visible
         .iter()
-        .skip(window.offset)
-        .take(window.end.saturating_sub(window.offset))
         .enumerate()
         .map(|(row, agent)| HitRegion {
             area: Rect::new(
@@ -1168,15 +1089,29 @@ fn stats_hit_regions(area: Rect, agents: &[&AgentRecord], window: TableWindow) -
         .collect()
 }
 
-pub(crate) fn render_stats_table(
+pub(super) fn render_stats_table(
     frame: &mut Frame<'_>,
     area: Rect,
     agents: &[&AgentRecord],
     selected_id: Option<&str>,
     requested_offset: usize,
     now: UtcDateTime,
-) -> (TableWindow, Vec<HitRegion>) {
-    let window = stats_table_window(area, agents, selected_id, requested_offset);
+) -> (usize, Vec<HitRegion>) {
+    let capacity = usize::from(area.height.saturating_sub(3));
+    let mut offset = requested_offset.min(agents.len().saturating_sub(capacity));
+    if capacity == 0 {
+        offset = 0;
+    } else if let Some(index) =
+        selected_id.and_then(|id| agents.iter().position(|agent| agent.id == id))
+    {
+        if index < offset {
+            offset = index;
+        } else if index >= offset + capacity {
+            offset = index + 1 - capacity;
+        }
+    }
+    let end = (offset + capacity).min(agents.len());
+    let visible = &agents[offset..end];
     let inner_width = area.width.saturating_sub(2);
     let (kind_width, mut pane_width, mut workspace_width, state_width, elapsed_width) =
         if inner_width >= theme::KITCHEN_TABLE_WIDE_COLUMNS_MIN_WIDTH {
@@ -1184,11 +1119,13 @@ pub(crate) fn render_stats_table(
         } else if inner_width >= theme::KITCHEN_TABLE_MEDIUM_COLUMNS_MIN_WIDTH {
             (7, 7, 9, 21, 9)
         } else if inner_width >= theme::KITCHEN_TABLE_NARROW_COLUMNS_MIN_WIDTH {
-            (7, 7, 9, 11, 7)
+            (7, 8, 9, 7, 7)
         } else if inner_width >= theme::KITCHEN_TABLE_COMPACT_COLUMNS_MIN_WIDTH {
-            (5, 6, 7, 9, 7)
+            (5, 7, 5, 7, 7)
+        } else if inner_width >= theme::KITCHEN_TABLE_PANE_MIN_WIDTH {
+            (0, 7, 0, 7, 0)
         } else {
-            (4, 5, 5, 7, 5)
+            (0, 0, 0, 7, 0)
         };
     let show_elapsed = inner_width >= theme::KITCHEN_TABLE_ELAPSED_MIN_WIDTH;
     let mut show_tickets = inner_width >= theme::KITCHEN_TABLE_TICKETS_MIN_WIDTH;
@@ -1221,305 +1158,219 @@ pub(crate) fn render_stats_table(
         pane_width = required_pane.min(locator_budget.saturating_sub(workspace_width));
         workspace_width = required_workspace.min(locator_budget.saturating_sub(pane_width));
     }
-    let agent_width = inner_width.saturating_sub(
-        2 + kind_width
-            + pane_width
-            + workspace_width
-            + state_width
-            + 5
-            + if show_elapsed { elapsed_width + 1 } else { 0 }
-            + if show_tickets { 8 } else { 0 }
-            + if show_runtime { 10 } else { 0 },
-    );
-    let rows = agents
-        .iter()
-        .copied()
-        .skip(window.offset)
-        .take(window.end.saturating_sub(window.offset))
-        .map(|agent| {
-            let selected = selected_id == Some(agent.id.as_str());
-            let entered = UtcDateTime::parse(&agent.state_entered_at, &Rfc3339).ok();
-            let elapsed = entered
-                .map(|value| (now - value).whole_milliseconds().max(0) as u64)
-                .unwrap_or(0);
-            let mut cells = vec![
-                Cell::from(format!(
-                    "{}{}",
-                    if selected { '>' } else { ' ' },
-                    if agent.state == AgentState::Blocked {
-                        '!'
-                    } else {
-                        ' '
-                    }
-                )),
-                Cell::from(compact_text(
-                    &sanitize_external(&agent.name),
-                    agent_width.into(),
-                ))
-                .style(Style::default().fg(theme::accent(agent.accent_index))),
-                Cell::from(compact_text(
-                    &available(agent.agent_kind.as_deref()),
-                    kind_width.into(),
-                )),
-                Cell::from(compact_text(
-                    &available(agent.pane_id.as_deref()),
-                    pane_width.into(),
-                )),
-                Cell::from(compact_text(
-                    &available(Some(
-                        if inner_width >= theme::KITCHEN_TABLE_FULL_LOCATORS_MIN_WIDTH {
-                            &agent.workspace
-                        } else {
-                            workspace_display_name(&agent.workspace)
-                        },
-                    )),
-                    workspace_width.into(),
-                )),
-                Cell::from(take_width(
-                    record_state_label(agent),
-                    state_width.into(),
-                    false,
-                ))
-                .style(Style::default().fg(theme::state_color(&agent.state))),
-            ];
-            if show_elapsed {
-                cells.push(Cell::from(format_duration(elapsed)));
-            }
-            if show_tickets {
-                cells.push(Cell::from(agent.session.tickets_text()));
-            }
-            if show_runtime {
-                cells.push(Cell::from(format_duration(agent.session.runtime_ms)));
-            }
-            let mut style = if selected {
-                Style::default().fg(theme::TEXT).bg(theme::PANEL2)
+    let details = [
+        ("KIND", kind_width),
+        ("PANE", pane_width),
+        (
+            if workspace_width < 9 {
+                "SPACE"
             } else {
-                Style::default()
-            };
-            if agent.state == AgentState::Blocked {
-                style = style.add_modifier(Modifier::BOLD);
-            }
-            Row::new(cells).style(style)
-        });
-    let mut widths = vec![
-        Constraint::Length(2),
-        Constraint::Length(agent_width),
-        Constraint::Length(kind_width),
-        Constraint::Length(pane_width),
-        Constraint::Length(workspace_width),
-        Constraint::Length(state_width),
+                "WORKSPACE"
+            },
+            workspace_width,
+        ),
+        ("STATE", state_width),
+        ("ELAPSED", if show_elapsed { elapsed_width } else { 0 }),
+        ("TICKETS", if show_tickets { 7 } else { 0 }),
+        ("MISE", if show_runtime { 9 } else { 0 }),
     ];
-    let mut headings = vec!["", "AGENT", "KIND", "PANE", "WORKSPACE", "STATE"];
-    if show_elapsed {
-        widths.push(Constraint::Length(elapsed_width));
-        headings.push("ELAPSED");
-    }
-    if show_tickets {
-        widths.push(Constraint::Length(7));
-        headings.push("TICKETS");
-    }
-    if show_runtime {
-        widths.push(Constraint::Length(9));
-        headings.push("MISE");
-    }
-    let blocked_count = agents
+    // Each column other than the name needs one separator. Zero-width
+    // columns don't take a separator or a cell.
+    let fixed = details
         .iter()
-        .filter(|agent| agent.state == AgentState::Blocked)
-        .count();
-    let range_start = usize::from(!agents.is_empty() && window.end > window.offset) + window.offset;
+        .filter(|(_, width)| *width > 0)
+        .map(|(_, width)| width + 1)
+        .sum::<u16>();
+    let agent_width = inner_width.saturating_sub(3 + fixed).max(1);
+    let columns = || [("", 2), ("AGENT", agent_width)].into_iter().chain(details);
+    let value = |text: Option<&str>, width: u16| {
+        if width < 11 && text.is_none_or(|s| s.trim().is_empty()) {
+            "—".to_owned()
+        } else {
+            compact_text(&available(text), width.into())
+        }
+    };
+    let rows = visible.iter().copied().map(|agent| {
+        let selected = selected_id == Some(agent.id.as_str());
+        let elapsed = elapsed_ms(agent, now).unwrap_or(0);
+        let state = record_state_label(agent);
+        let state = if state.len() > usize::from(state_width) {
+            state.split_once(" / ").map_or(state, |(word, _)| word)
+        } else {
+            state
+        };
+        let workspace = if inner_width >= theme::KITCHEN_TABLE_FULL_LOCATORS_MIN_WIDTH {
+            &agent.workspace
+        } else {
+            workspace_display_name(&agent.workspace)
+        };
+        let cells = [
+            Cell::from(format!(
+                "{}{}",
+                if selected { '>' } else { ' ' },
+                if agent.is_blocked() { '!' } else { ' ' }
+            )),
+            Cell::from(compact_text(
+                &sanitize_external(&agent.name),
+                agent_width.into(),
+            ))
+            .style(Style::default().fg(theme::accent(agent.accent_index))),
+            Cell::from(value(agent.agent_kind.as_deref(), kind_width)),
+            Cell::from(value(agent.pane_id.as_deref(), pane_width)),
+            Cell::from(value(Some(workspace), workspace_width)),
+            Cell::from(state).style(Style::default().fg(theme::state_color(&agent.state))),
+            Cell::from(format_duration(elapsed)),
+            Cell::from(
+                agent
+                    .session
+                    .observed_tickets()
+                    .map_or_else(|| "—".into(), |n| n.to_string()),
+            ),
+            Cell::from(format_duration(agent.session.runtime_ms)),
+        ]
+        .into_iter()
+        .zip(columns())
+        .filter_map(|(cell, (_, width))| (width > 0).then_some(cell));
+        let mut style = if selected {
+            Style::default().fg(theme::TEXT).bg(theme::PANEL2)
+        } else {
+            Style::default()
+        };
+        if agent.is_blocked() {
+            style = style.add_modifier(Modifier::BOLD);
+        }
+        Row::new(cells).style(style)
+    });
+    let shown = columns().filter(|(_, w)| *w > 0);
+    let widths = shown.clone().map(|(_, width)| Constraint::Length(width));
+    let headings = shown.map(|(title, _)| title);
+    let blocked_count = agents.iter().filter(|agent| agent.is_blocked()).count();
+    let range_start = offset + usize::from(!visible.is_empty());
     frame.render_widget(
         Table::new(rows, widths)
             .header(Row::new(headings).style(Style::default().add_modifier(Modifier::BOLD)))
             .column_spacing(1)
             .block(Block::default().borders(Borders::ALL).title(format!(
                 "Kitchen status · {range_start}-{}/{} · {blocked_count} blocked",
-                window.end,
+                end,
                 agents.len()
             ))),
         area,
     );
-    let hits = stats_hit_regions(area, agents, window);
-    (window, hits)
+    // With no rows on screen (e.g. mid-resize), preserve the scroll position.
+    let offset = if visible.is_empty() {
+        requested_offset
+    } else {
+        offset
+    };
+    (offset, stats_hit_regions(area, visible))
 }
 
-#[cfg(test)]
-fn test_table_window(
-    area: Rect,
-    table: &AgentTable,
-    now: UtcDateTime,
-    scope: &Scope,
-    selected_id: Option<&str>,
-    requested_offset: usize,
-) -> TableWindow {
-    let agents = table.scoped_agents(scope.id.as_deref()).collect::<Vec<_>>();
-    let (title, source_copy) = status_lines(
-        table.mode(),
-        table.source_status(),
-        table.source_diagnostic(),
-        table.agents().count(),
-    );
-    let header = Paragraph::new(vec![
-        Line::from(title),
-        Line::from(format!("{source_copy} · {}", scope_summary(table, scope))),
-        Line::from(service_line(table, now, scope.id.as_deref())),
+fn table_header(screen: &Screen<'_>) -> Paragraph<'static> {
+    let (title, source) = scoped_header(screen.table, &screen.navigation.scope);
+    Paragraph::new(vec![
+        Line::styled(title, Style::default().add_modifier(Modifier::BOLD)),
+        Line::from(source),
+        Line::from(service_line(screen)),
     ])
-    .wrap(Wrap { trim: true });
-    let header_content_height = u16::try_from(header.line_count(area.width)).unwrap_or(u16::MAX);
-    table_window(
-        area,
-        table,
-        &agents,
-        selected_id,
-        requested_offset,
-        header_content_height,
-    )
-    .window
+    .wrap(Wrap { trim: true })
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn draw_scoped_with_hits(
+pub(super) fn draw_table(
     frame: &mut Frame<'_>,
-    table: &AgentTable,
-    warning: Option<&str>,
-    now: UtcDateTime,
-    _tick: u64,
-    selected_id: Option<&str>,
-    table_offset: usize,
-    scope: &Scope,
-) -> Vec<HitRegion> {
+    screen: &Screen<'_>,
+    agents: &[&AgentRecord],
+) -> (usize, Vec<HitRegion>) {
+    let Screen {
+        table,
+        navigation,
+        now,
+        ..
+    } = *screen;
+    let table_offset = navigation.offset;
+    let selected_id = navigation.selection();
     let compact = frame.area().height < 20;
-    let agents = table.scoped_agents(scope.id.as_deref()).collect::<Vec<_>>();
-    let (title, source_copy) = status_lines(
-        table.mode(),
-        table.source_status(),
-        table.source_diagnostic(),
-        table.agents().count(),
-    );
-    let mut header = Paragraph::new(vec![
-        Line::from(Span::styled(
-            title,
-            Style::default().add_modifier(Modifier::BOLD),
-        )),
-        Line::from(format!("{source_copy} · {}", scope_summary(table, scope))),
-        Line::from(service_line(table, now, scope.id.as_deref())),
-    ])
-    .wrap(Wrap { trim: true });
+    let mut header = table_header(screen);
     let header_content_height =
         u16::try_from(header.line_count(frame.area().width)).unwrap_or(u16::MAX);
     if !compact {
         header = header.block(Block::default().borders(Borders::BOTTOM));
     }
-    let layout = table_window(
-        frame.area(),
-        table,
-        &agents,
-        selected_id,
-        table_offset,
-        header_content_height,
-    );
-    let areas = layout.areas;
-    frame.render_widget(header, areas[0]);
-    let (_, hits) = render_stats_table(
-        frame,
-        areas[1],
-        &agents,
-        selected_id,
-        layout.window.offset,
-        now,
-    );
-    let board_rows = table.board().iter().rev().take(3).map(|entry| {
-        Row::new([format!(
-            "{} · mise {} · FINAL {}",
-            sanitize_external(&entry.name),
-            format_duration(entry.runtime_ms),
-            state_label(&entry.final_state)
-        )])
-    });
-    frame.render_widget(
-        Table::new(board_rows, [Constraint::Min(1)])
-            .style(
-                Style::default()
-                    .fg(theme::COMPACT_CHALK)
-                    .bg(theme::COMPACT_BOARD),
-            )
-            .block(Block::default().borders(Borders::ALL).title("86 BOARD")),
-        areas[2],
-    );
-    let keys = if selected_id.is_some() {
-        "Tab / Shift+Tab select · b next blocked · w scope · a all · Esc close · q quit"
+    let header_height = if compact {
+        header_content_height.max(2)
     } else {
-        "q / Esc quit · b next blocked · w scope · a all"
+        header_content_height.saturating_add(1).max(4)
     };
-    let board = format!("86 {}/{BOARD_CAP}", table.board().len());
-    let status = warning.map_or_else(
-        || format!("{keys} · {board}"),
-        |warning| format!("{} · {keys} · {board}", sanitize_external(warning)),
+    let header_height = if agents.is_empty() {
+        header_height
+    } else {
+        header_height.min(frame.area().height.saturating_sub(5).max(1))
+    };
+    // The freezer keeps every retained visit. Its preview uses only space left
+    // over after the live table, including in a short split pane.
+    let available = frame
+        .area()
+        .height
+        .saturating_sub(header_height.saturating_add(1));
+    let live_height = available.min(
+        u16::try_from(agents.len())
+            .unwrap_or(u16::MAX)
+            .saturating_add(3),
     );
-    frame.render_widget(Paragraph::new(Line::from(status)), areas[4]);
-    hits
+    let preview_height = (available - live_height).min(table.board().len().min(3) as u16 + 2);
+    let areas = Layout::vertical([
+        Constraint::Length(header_height),
+        Constraint::Length(live_height),
+        Constraint::Length(preview_height),
+        Constraint::Min(0),
+        Constraint::Length(1),
+    ])
+    .split(frame.area());
+    frame.render_widget(header, areas[0]);
+    let (offset, hits) =
+        render_stats_table(frame, areas[1], agents, selected_id, table_offset, now);
+    if preview_height >= 3 {
+        let board_rows = table.board().iter().rev().take(3).map(|entry| {
+            Row::new([format!(
+                "{} · mise {} · FINAL {}",
+                sanitize_external(&entry.name),
+                format_duration(entry.session.runtime_ms),
+                entry.final_state.as_ref().map_or("UNKNOWN", state_label)
+            )])
+        });
+        frame.render_widget(
+            Table::new(board_rows, [Constraint::Min(1)])
+                .style(
+                    Style::default()
+                        .fg(theme::COMPACT_CHALK)
+                        .bg(theme::COMPACT_BOARD),
+                )
+                .block(Block::default().borders(Borders::ALL).title("86 BOARD")),
+            areas[2],
+        );
+    }
+    frame.render_widget(Paragraph::new(screen.footer(areas[4].width)), areas[4]);
+    (offset, hits)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn draw_scoped(
-    frame: &mut Frame<'_>,
-    table: &AgentTable,
-    warning: Option<&str>,
-    now: UtcDateTime,
-    tick: u64,
-    selected_id: Option<&str>,
-    table_offset: usize,
-    scope: &Scope,
-) {
-    let _ = draw_scoped_with_hits(
-        frame,
-        table,
-        warning,
-        now,
-        tick,
-        selected_id,
-        table_offset,
-        scope,
-    );
-}
-
-pub(crate) fn draw_freezer_scoped(
-    frame: &mut Frame<'_>,
-    table: &AgentTable,
-    warning: Option<&str>,
-    now: UtcDateTime,
-    selected_id: Option<&str>,
-) {
+pub(super) fn draw_freezer_table(frame: &mut Frame<'_>, screen: &Screen<'_>) {
+    let table = screen.table;
+    let selected_id = screen.navigation.selection();
     let total = table.board().len();
     let selected = selected_id.and_then(|id| table.board_entry(id));
     let inspect_height = selected
         .map(|(index, entry)| freezer_inspect_height(entry, index + 1, total, frame.area().width))
         .unwrap_or(0);
-    let (title, source_copy) = status_lines(
-        table.mode(),
-        table.source_status(),
-        table.source_diagnostic(),
-        table.agents().count(),
-    );
-    let header = Paragraph::new(vec![
-        Line::from(Span::styled(
-            title,
-            Style::default().add_modifier(Modifier::BOLD),
-        )),
-        Line::from(source_copy),
-        Line::from(service_line(table, now, None)),
-    ])
-    .wrap(Wrap { trim: true });
+    let header = table_header(screen);
     let header_height =
         u16::try_from(header.line_count(frame.area().width.max(1))).unwrap_or(u16::MAX);
-    let areas = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(header_height),
-            Constraint::Min(3),
-            Constraint::Length(inspect_height),
-            Constraint::Length(1),
-        ])
-        .split(frame.area());
+    let areas = Layout::vertical([
+        Constraint::Length(header_height),
+        Constraint::Min(3),
+        Constraint::Length(inspect_height),
+        Constraint::Length(1),
+    ])
+    .split(frame.area());
     frame.render_widget(header, areas[0]);
 
     let capacity = usize::from(areas[1].height.saturating_sub(3)).max(1);
@@ -1535,7 +1386,7 @@ pub(crate) fn draw_freezer_scoped(
         .skip(offset)
         .take(capacity)
         .map(|(index, entry)| {
-            let is_selected = selected_id == Some(entry.id.as_str());
+            let is_selected = selected_id == Some(entry.lifetime_id.as_str());
             Row::new([
                 if is_selected {
                     format!("> {} of {total}", index + 1)
@@ -1543,9 +1394,13 @@ pub(crate) fn draw_freezer_scoped(
                     format!("{} of {total}", index + 1)
                 },
                 sanitize_external(&entry.name),
-                state_label(&entry.final_state).into(),
-                format_duration(entry.runtime_ms),
-                board_tickets(entry),
+                entry
+                    .final_state
+                    .as_ref()
+                    .map_or("UNKNOWN", state_label)
+                    .into(),
+                format_duration(entry.session.runtime_ms),
+                entry.session.tickets_text(),
             ])
             .style(if is_selected {
                 Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
@@ -1576,15 +1431,7 @@ pub(crate) fn draw_freezer_scoped(
     if let Some((index, entry)) = selected {
         frame.render_widget(freezer_inspect_paragraph(entry, index + 1, total), areas[2]);
     }
-    let keys = freezer_keys(
-        selected.is_some(),
-        frame.area().width <= theme::FREEZER_COMPACT_FOOTER_MAX_WIDTH,
-    );
-    let status = warning.map_or_else(
-        || keys.clone(),
-        |warning| format!("{} · {keys}", sanitize_external(warning)),
-    );
-    frame.render_widget(Paragraph::new(status), areas[3]);
+    frame.render_widget(Paragraph::new(screen.footer(areas[3].width)), areas[3]);
 }
 
 #[cfg(test)]
@@ -1607,8 +1454,8 @@ mod tests {
         assert_eq!(agents[1].session.tickets_text(), "0");
     }
     use super::super::{
-        handle_key_with_scope, handle_mouse, reconcile_scope, retain_board_selection,
-        retain_selection, scene, SceneView, HELP_LINES, KEY_ESC_KITCHEN,
+        handle_mouse, reconcile_scope, retain_board_selection, retain_selection, scene,
+        scene::tests::navigation, Navigation, Overlay, SceneView, HELP_LINES, KEY_ESC_KITCHEN,
     };
     use super::*;
     use crate::adapter::Normalizer;
@@ -1618,8 +1465,30 @@ mod tests {
         WorkspaceRecord,
     };
     use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-    use ratatui::{backend::TestBackend, buffer::Buffer, style::Color, Terminal};
+    use ratatui::{backend::TestBackend, buffer::Buffer, Terminal};
     use tokio_util::sync::CancellationToken;
+
+    fn draw_scoped(
+        frame: &mut Frame<'_>,
+        table: &AgentTable,
+        warning: Option<&str>,
+        now: UtcDateTime,
+        selected: Option<&str>,
+        scope: &Scope,
+    ) {
+        let nav = Navigation {
+            selected: selected.map(str::to_owned),
+            scope: scope.clone(),
+            ..Default::default()
+        };
+        let mut screen = Screen {
+            warning,
+            now,
+            ..Screen::sample(table, &nav)
+        };
+        screen.capabilities.scene_supported = false;
+        screen.draw(frame);
+    }
 
     #[tokio::test]
     async fn fixture_backed_inspection_identity_is_unambiguous() {
@@ -1664,6 +1533,16 @@ mod tests {
         assert!(labels.iter().all(|label| display_width(label) <= 18));
         assert!(labels[0].ends_with("-19"));
         assert!(labels[1].ends_with("-20"));
+
+        let mut short = normalized.agents.clone();
+        short[0].pane_id = Some("pane-28".into());
+        short[1].pane_id = Some("pane-32".into());
+        let peers = short.iter().collect::<Vec<_>>();
+        assert_eq!(station_display_name(peers[0], &peers, 10), "pane-28");
+        assert_eq!(
+            station_display_name(peers[1], &peers, 19),
+            "same chef · pane-32"
+        );
 
         let mut distinct_workspaces = source.clone();
         distinct_workspaces["workspaces"][1]["label"] = "/work/two/different-pantry".into();
@@ -1720,7 +1599,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(60, 18)).unwrap();
         let now = time::macros::utc_datetime!(2026-08-13 12:00:00);
         terminal
-            .draw(|frame| draw_scoped(frame, &table, None, now, 0, None, 0, &Scope::default()))
+            .draw(|frame| draw_scoped(frame, &table, None, now, None, &Scope::default()))
             .unwrap();
         let fallback = buffer_text(&terminal);
         assert!(fallback.contains("-19"));
@@ -1733,10 +1612,7 @@ mod tests {
             SceneView::Kitchen,
             false,
         );
-        assert!(
-            initial.contains("‼ BLOCKED  y · fictional…prefix-19, y · fictional…prefix-20  00:00"),
-            "{initial}"
-        );
+        assert!(initial.contains("2 blocked · same chef · "), "{initial}");
         assert!(initial.contains("-19"));
         assert!(initial.contains("-20"));
         assert!(initial.contains("example-pantry"));
@@ -1830,9 +1706,7 @@ mod tests {
         table.apply(AgentStateEvent::Delta {
             version: 1,
             mode: AppMode::Live,
-            operation: DeltaOperation::Upsert,
-            agent: Some(agent),
-            agent_id: None,
+            operation: DeltaOperation::upsert(agent),
         });
     }
 
@@ -1858,21 +1732,13 @@ mod tests {
         let now = time::macros::utc_datetime!(2026-08-13 12:00:00);
         terminal
             .draw(|frame| {
-                scene::draw_view_scoped(
-                    frame,
-                    table,
-                    None,
-                    now,
-                    0,
-                    super::super::canvas::ColorMode::Xterm256,
-                    true,
-                    selected_id,
-                    0,
-                    scene_view,
-                    help_open,
-                    false,
-                    &Scope::default(),
-                )
+                let mut nav = navigation(scene_view, selected_id);
+                if help_open {
+                    nav.overlay = Overlay::Help(0);
+                }
+                let mut screen = Screen::sample(table, &nav);
+                screen.now = now;
+                screen.draw(frame);
             })
             .unwrap();
         buffer_text(&terminal)
@@ -1887,87 +1753,16 @@ mod tests {
         serde_json::from_str(&text).unwrap()
     }
 
-    fn buffer_dump(buffer: &Buffer) -> String {
-        let mut dump = format!("AREA {}x{}\n", buffer.area.width, buffer.area.height);
-        for y in buffer.area.y..buffer.area.bottom() {
-            let text = (buffer.area.x..buffer.area.right())
-                .map(|x| buffer.cell((x, y)).unwrap().symbol())
-                .collect::<String>();
-            dump.push_str(&format!("TEXT {y:02} {text:?}\n"));
-            let mut x = buffer.area.x;
-            while x < buffer.area.right() {
-                let cell = buffer.cell((x, y)).unwrap();
-                let styled = cell.fg != Color::Reset
-                    || cell.bg != Color::Reset
-                    || !cell.modifier.is_empty()
-                    || cell.diff_option != CellDiffOption::None;
-                if !styled {
-                    x += 1;
-                    continue;
-                }
-                let start = x;
-                x += 1;
-                while x < buffer.area.right() {
-                    let next = buffer.cell((x, y)).unwrap();
-                    if next.fg != cell.fg
-                        || next.bg != cell.bg
-                        || next.modifier != cell.modifier
-                        || next.diff_option != cell.diff_option
-                    {
-                        break;
-                    }
-                    x += 1;
-                }
-                dump.push_str(&format!(
-                    "STYLE {y:02} {start:03}..{x:03} fg={:?} bg={:?} mod={:?} skip={}\n",
-                    cell.fg,
-                    cell.bg,
-                    cell.modifier,
-                    cell.diff_option == CellDiffOption::Skip
-                ));
-            }
-        }
-        dump
-    }
-
-    fn render_dump(table: &AgentTable, warning: Option<&str>) -> String {
-        let backend = TestBackend::new(110, 24);
-        let mut terminal = Terminal::new(backend).unwrap();
-        let now = time::macros::utc_datetime!(2026-08-13 12:02:05);
-        terminal
-            .draw(|frame| draw_scoped(frame, table, warning, now, 9, None, 0, &Scope::default()))
-            .unwrap();
-        buffer_dump(terminal.backend().buffer())
-    }
-
-    fn golden_result(name: &str, table: &AgentTable, warning: Option<&str>) -> Result<(), String> {
-        let first = render_dump(table, warning);
-        let second = render_dump(table, warning);
-        if first != second {
-            return Err("fixed inputs did not render identically twice".into());
-        }
-        let path = format!(
-            "{}/tests/goldens/tui-{name}.txt",
-            env!("CARGO_MANIFEST_DIR")
-        );
-        if std::env::var_os("UPDATE_SCENE_GOLDENS").is_some() {
-            std::fs::write(&path, &first).unwrap();
-        }
-        let expected = std::fs::read_to_string(&path).unwrap();
-        if first != expected {
-            let line = first
-                .lines()
-                .zip(expected.lines())
-                .position(|(actual, expected)| actual != expected)
-                .unwrap_or_else(|| first.lines().count().min(expected.lines().count()));
-            return Err(format!(
-                "golden mismatch at {path}, line {}\nexpected: {:?}\nactual:   {:?}\n\ncomplete actual dump:\n{first}",
-                line + 1,
-                expected.lines().nth(line),
-                first.lines().nth(line),
-            ));
-        }
-        Ok(())
+    fn check_screen(name: &str, table: &AgentTable, warning: Option<&str>) {
+        crate::tui::golden::check(&format!("tui-{name}"), || {
+            let backend = TestBackend::new(110, 24);
+            let mut terminal = Terminal::new(backend).unwrap();
+            let now = time::macros::utc_datetime!(2026-08-13 12:02:05);
+            terminal
+                .draw(|frame| draw_scoped(frame, table, warning, now, None, &Scope::default()))
+                .unwrap();
+            terminal.backend().buffer().clone()
+        });
     }
 
     #[test]
@@ -2011,31 +1806,22 @@ mod tests {
             table
                 .board()
                 .iter()
-                .map(|entry| &entry.id)
+                .map(|entry| &entry.lifetime_id)
                 .collect::<std::collections::HashSet<_>>()
                 .len(),
             BOARD_CAP
         );
 
-        let newest = table.board().last().unwrap().id.clone();
+        let newest = table.board().last().unwrap().lifetime_id.clone();
         let mut fallback = Terminal::new(TestBackend::new(80, 24)).unwrap();
         fallback
             .draw(|frame| {
-                scene::draw_view_scoped(
-                    frame,
-                    &table,
-                    None,
-                    UtcDateTime::now(),
-                    0,
-                    super::super::canvas::ColorMode::Xterm256,
-                    false,
-                    Some(&newest),
-                    0,
-                    SceneView::Freezer,
-                    false,
-                    true,
-                    &Scope::default(),
-                )
+                let nav = navigation(SceneView::Freezer, Some(&newest));
+                let mut screen = Screen::sample(&table, &nav);
+                screen.now = UtcDateTime::now();
+                screen.capabilities.scene_supported = false;
+                screen.capabilities.reduced_motion = true;
+                screen.draw(frame);
             })
             .unwrap();
         let fallback = buffer_text(&fallback);
@@ -2046,25 +1832,19 @@ mod tests {
         );
 
         for (width, height) in [(80, 24), (110, 40)] {
-            let mut selected = None;
-            let mut view = SceneView::Freezer;
-            let mut help = false;
+            let mut nav = Navigation {
+                view: SceneView::Freezer,
+                ..Default::default()
+            };
             let shutdown = CancellationToken::new();
             for newest_index in 0..BOARD_CAP {
-                assert!(!handle_key_with_scope(
-                    KeyCode::Tab,
-                    &table,
-                    &mut selected,
-                    &mut view,
-                    &mut help,
-                    &mut Scope::default(),
-                    &shutdown,
-                ));
+                assert!(!nav.key(KeyCode::Tab, &table, &shutdown));
                 let ordinal = BOARD_CAP - newest_index;
-                let output = render_scene(&table, width, height, selected.as_deref(), view, false);
+                let output = render_scene(&table, width, height, nav.selection(), nav.view, false);
                 assert!(
                     output.contains(&format!("Retained session: {ordinal} of {BOARD_CAP}")),
-                    "{width}x{height} selected {selected:?}: {output:?}"
+                    "{width}x{height} selected {:?}: {output:?}",
+                    nav.selection()
                 );
                 assert!(output.contains(&format!("Fixture lifetime {ordinal}")));
                 let facts = format!(
@@ -2073,30 +1853,14 @@ mod tests {
                 );
                 assert!(output.contains(&facts), "missing {facts:?} in {output:?}");
             }
-            assert!(!handle_key_with_scope(
-                KeyCode::Esc,
-                &table,
-                &mut selected,
-                &mut view,
-                &mut help,
-                &mut Scope::default(),
-                &shutdown,
-            ));
-            assert_eq!(selected, None);
-            assert_eq!(view, SceneView::Freezer);
-            assert!(!handle_key_with_scope(
-                KeyCode::Esc,
-                &table,
-                &mut selected,
-                &mut view,
-                &mut help,
-                &mut Scope::default(),
-                &shutdown,
-            ));
-            assert_eq!(view, SceneView::Kitchen);
+            assert!(!nav.key(KeyCode::Esc, &table, &shutdown));
+            assert_eq!(nav.selection(), None);
+            assert_eq!(nav.view, SceneView::Freezer);
+            assert!(!nav.key(KeyCode::Esc, &table, &shutdown));
+            assert_eq!(nav.view, SceneView::Kitchen);
         }
 
-        let oldest = table.board()[0].id.clone();
+        let oldest = table.board()[0].lifetime_id.clone();
         let mut selected = Some(oldest);
         lifetime.state = AgentState::Working;
         apply_upsert(&mut table, lifetime.clone());
@@ -2134,7 +1898,7 @@ mod tests {
                 "2026-09-06T00:00:00Z",
             )
             .unwrap();
-        feed.apply_normalized_for_test(protocol22).await;
+        feed.apply_live(protocol22).await;
         table.apply(feed.snapshot().await);
         let agent = table.agents().next().unwrap();
         assert_eq!(agent.id, "fictional-terminal-current");
@@ -2161,31 +1925,23 @@ mod tests {
             .normalize_snapshot_value(source.clone(), "2026-08-13T12:00:00Z")
             .unwrap();
         let feed = Feed::fixed(AppMode::Live, vec![]).await;
-        feed.apply_normalized_for_test(blocked).await;
+        feed.apply_live(blocked).await;
         let mut table = AgentTable::default();
         table.apply(feed.snapshot().await);
-        let mut selected = None;
+        let mut nav = Navigation::default();
         let shutdown = CancellationToken::new();
-        assert!(!handle_key_with_scope(
-            KeyCode::Char('b'),
-            &table,
-            &mut selected,
-            &mut SceneView::Kitchen,
-            &mut false,
-            &mut Scope::default(),
-            &shutdown,
-        ));
-        assert_eq!(selected.as_deref(), Some("fictional-terminal-20"));
+        assert!(!nav.key(KeyCode::Char('b'), &table, &shutdown));
+        assert_eq!(nav.selected.as_deref(), Some("fictional-terminal-20"));
 
         let moved_locator = "fictional-moved-pane-20-current-locator";
         source["agents"][0]["pane_id"] = moved_locator.into();
         let moved = normalizer
             .normalize_snapshot_value(source.clone(), "2026-08-13T12:00:01Z")
             .unwrap();
-        feed.apply_normalized_for_test(moved).await;
+        feed.apply_live(moved).await;
         table.apply(feed.snapshot().await);
-        retain_selection(&mut selected, &table, &Scope::default());
-        assert_eq!(selected.as_deref(), Some("fictional-terminal-20"));
+        retain_selection(&mut nav.selected, &table, &Scope::default());
+        assert_eq!(nav.selected.as_deref(), Some("fictional-terminal-20"));
         assert_eq!(
             table.agents().next().unwrap().pane_id.as_deref(),
             Some(moved_locator)
@@ -2194,7 +1950,7 @@ mod tests {
             &table,
             160,
             40,
-            selected.as_deref(),
+            nav.selected.as_deref(),
             SceneView::Kitchen,
             false,
         );
@@ -2203,7 +1959,7 @@ mod tests {
             &table,
             100,
             40,
-            selected.as_deref(),
+            nav.selected.as_deref(),
             SceneView::Kitchen,
             true,
         );
@@ -2214,10 +1970,10 @@ mod tests {
         let absent = normalizer
             .normalize_snapshot_value(source, "2026-08-13T12:00:02Z")
             .unwrap();
-        feed.apply_normalized_for_test(absent).await;
+        feed.apply_live(absent).await;
         table.apply(feed.snapshot().await);
-        retain_selection(&mut selected, &table, &Scope::default());
-        assert_eq!(selected, None);
+        retain_selection(&mut nav.selected, &table, &Scope::default());
+        assert_eq!(nav.selected, None);
     }
 
     #[test]
@@ -2239,38 +1995,18 @@ mod tests {
             workspaces: Some(normalized.workspaces),
         });
         let shutdown = CancellationToken::new();
-        let mut selected = None;
-        assert!(!handle_key_with_scope(
-            KeyCode::Tab,
-            &table,
-            &mut selected,
-            &mut SceneView::Kitchen,
-            &mut false,
-            &mut Scope::default(),
-            &shutdown,
-        ));
-        assert_eq!(selected.as_deref(), Some("fictional-terminal-20"));
+        let mut nav = Navigation::default();
+        assert!(!nav.key(KeyCode::Tab, &table, &shutdown));
+        assert_eq!(nav.selected.as_deref(), Some("fictional-terminal-20"));
 
         let backend = TestBackend::new(80, 24);
         let mut terminal = Terminal::new(backend).unwrap();
         let now = time::macros::utc_datetime!(2026-08-13 12:00:00);
         terminal
             .draw(|frame| {
-                scene::draw_view_scoped(
-                    frame,
-                    &table,
-                    None,
-                    now,
-                    0,
-                    super::super::canvas::ColorMode::Xterm256,
-                    true,
-                    selected.as_deref(),
-                    0,
-                    SceneView::Kitchen,
-                    false,
-                    false,
-                    &Scope::default(),
-                )
+                let mut screen = Screen::sample(&table, &nav);
+                screen.now = now;
+                screen.draw(frame);
             })
             .unwrap();
         let strip = terminal
@@ -2293,7 +2029,7 @@ mod tests {
                 "missing {expected:?} in {strip:?}"
             );
         }
-        assert_eq!(strip.matches("Una…ble").count(), 1);
+        assert_eq!(strip.matches("—").count(), 1);
         assert!(!terminal
             .backend()
             .buffer()
@@ -2314,63 +2050,27 @@ mod tests {
         let mut compact = Terminal::new(TestBackend::new(79, 23)).unwrap();
         compact
             .draw(|frame| {
-                scene::draw_view_scoped(
-                    frame,
-                    &table,
-                    None,
-                    now,
-                    0,
-                    super::super::canvas::ColorMode::Xterm256,
-                    true,
-                    selected.as_deref(),
-                    0,
-                    SceneView::Kitchen,
-                    false,
-                    false,
-                    &Scope::default(),
-                )
+                let mut screen = Screen::sample(&table, &nav);
+                screen.now = now;
+                screen.draw(frame);
             })
             .unwrap();
         assert!(buffer_text(&compact).contains(">  example-cook"));
 
-        assert!(!handle_key_with_scope(
-            KeyCode::Esc,
-            &table,
-            &mut selected,
-            &mut SceneView::Kitchen,
-            &mut false,
-            &mut Scope::default(),
-            &shutdown,
-        ));
-        assert_eq!(selected, None);
+        assert!(!nav.key(KeyCode::Esc, &table, &shutdown));
+        assert_eq!(nav.selected, None);
         assert!(!shutdown.is_cancelled());
-        assert!(!handle_key_with_scope(
-            KeyCode::Tab,
-            &table,
-            &mut selected,
-            &mut SceneView::Kitchen,
-            &mut false,
-            &mut Scope::default(),
-            &shutdown,
-        ));
+        assert!(!nav.key(KeyCode::Tab, &table, &shutdown));
         table.apply(AgentStateEvent::Delta {
             version: 1,
             mode: AppMode::Live,
-            operation: DeltaOperation::Remove,
-            agent: None,
-            agent_id: Some("fictional-terminal-20".into()),
+            operation: DeltaOperation::Remove {
+                agent_id: "fictional-terminal-20".into(),
+            },
         });
-        retain_selection(&mut selected, &table, &Scope::default());
-        assert_eq!(selected, None);
-        assert!(handle_key_with_scope(
-            KeyCode::Esc,
-            &table,
-            &mut selected,
-            &mut SceneView::Kitchen,
-            &mut false,
-            &mut Scope::default(),
-            &shutdown,
-        ));
+        retain_selection(&mut nav.selected, &table, &Scope::default());
+        assert_eq!(nav.selected, None);
+        assert!(nav.key(KeyCode::Esc, &table, &shutdown));
         assert!(shutdown.is_cancelled());
     }
 
@@ -2421,30 +2121,14 @@ mod tests {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             terminal
                 .draw(|frame| {
-                    *offset = test_table_window(
-                        frame.area(),
-                        &table,
-                        now,
-                        &Scope::default(),
-                        selected,
-                        *offset,
-                    )
-                    .offset;
-                    scene::draw_view_scoped(
-                        frame,
-                        &table,
-                        None,
-                        now,
-                        0,
-                        super::super::canvas::ColorMode::Xterm256,
-                        true,
-                        selected,
-                        *offset,
-                        SceneView::Kitchen,
-                        false,
-                        false,
-                        &Scope::default(),
-                    )
+                    let nav = Navigation {
+                        selected: selected.map(str::to_owned),
+                        offset: *offset,
+                        ..Default::default()
+                    };
+                    let mut screen = Screen::sample(&table, &nav);
+                    screen.now = now;
+                    *offset = screen.draw(frame).0;
                 })
                 .unwrap();
             buffer_text(&terminal)
@@ -2453,9 +2137,7 @@ mod tests {
 
         for (width, height) in [(60, 12), (80, 24)] {
             let mut offset = 0;
-            let mut view = SceneView::Kitchen;
-            let mut help_open = false;
-            let mut scope = Scope::default();
+
             let initial = render(width, height, None, &mut offset);
             assert!(
                 initial.contains("/30 · 1 blocked"),
@@ -2463,52 +2145,33 @@ mod tests {
             );
             assert!(!initial.contains("│Cook29"));
 
-            let mut selected = None;
+            let mut nav = Navigation::default();
             for index in 0..30 {
-                assert!(!handle_key_with_scope(
-                    KeyCode::Tab,
-                    &table,
-                    &mut selected,
-                    &mut view,
-                    &mut help_open,
-                    &mut scope,
-                    &shutdown,
-                ));
-                let output = render(width, height, selected.as_deref(), &mut offset);
+                assert!(!nav.key(KeyCode::Tab, &table, &shutdown));
+                let output = render(width, height, nav.selected.as_deref(), &mut offset);
                 assert!(
                     output.contains(&format!(
                         ">{} Cook{index:02}",
                         if index == 29 { '!' } else { ' ' }
                     )),
-                    "{width}x{height} could not show {selected:?}: {output:?}"
+                    "{width}x{height} could not show {:?}: {output:?}",
+                    nav.selected
                 );
             }
 
-            selected = None;
-            assert!(!handle_key_with_scope(
-                KeyCode::BackTab,
-                &table,
-                &mut selected,
-                &mut view,
-                &mut help_open,
-                &mut scope,
-                &shutdown,
-            ));
-            assert_eq!(selected.as_deref(), Some("fixture-29"));
-            assert!(render(width, height, selected.as_deref(), &mut offset).contains(">! Cook29"));
+            nav.selected = None;
+            assert!(!nav.key(KeyCode::BackTab, &table, &shutdown));
+            assert_eq!(nav.selected.as_deref(), Some("fixture-29"));
+            assert!(
+                render(width, height, nav.selected.as_deref(), &mut offset).contains(">! Cook29")
+            );
 
-            selected = None;
-            assert!(!handle_key_with_scope(
-                KeyCode::Char('b'),
-                &table,
-                &mut selected,
-                &mut view,
-                &mut help_open,
-                &mut scope,
-                &shutdown,
-            ));
-            assert_eq!(selected.as_deref(), Some("fixture-29"));
-            assert!(render(width, height, selected.as_deref(), &mut offset).contains(">! Cook29"));
+            nav.selected = None;
+            assert!(!nav.key(KeyCode::Char('b'), &table, &shutdown));
+            assert_eq!(nav.selected.as_deref(), Some("fixture-29"));
+            assert!(
+                render(width, height, nav.selected.as_deref(), &mut offset).contains(">! Cook29")
+            );
         }
 
         let selected = Some("fixture-29".to_owned());
@@ -2541,41 +2204,23 @@ mod tests {
             workspaces: Some(normalized.workspaces),
         });
         let shutdown = CancellationToken::new();
-        let mut selected = None;
-        let mut scene_view = SceneView::Kitchen;
-        let mut help_open = false;
+        let mut nav = Navigation::default();
 
-        assert!(!handle_key_with_scope(
-            KeyCode::Char('?'),
-            &table,
-            &mut selected,
-            &mut scene_view,
-            &mut help_open,
-            &mut Scope::default(),
-            &shutdown,
-        ));
-        assert!(help_open);
+        assert!(!nav.key(KeyCode::Char('?'), &table, &shutdown));
+        assert!(nav.help_scroll().is_some());
         for code in [
             KeyCode::Tab,
             KeyCode::BackTab,
             KeyCode::Char('b'),
             KeyCode::Char('f'),
         ] {
-            assert!(!handle_key_with_scope(
-                code,
-                &table,
-                &mut selected,
-                &mut scene_view,
-                &mut help_open,
-                &mut Scope::default(),
-                &shutdown,
-            ));
+            assert!(!nav.key(code, &table, &shutdown));
         }
-        assert_eq!(selected, None);
-        assert_eq!(scene_view, SceneView::Kitchen);
+        assert_eq!(nav.selected, None);
+        assert_eq!(nav.view, SceneView::Kitchen);
 
-        let compact = render_scene(&table, 79, 23, None, scene_view, help_open);
-        let narrow = render_scene(&table, 20, 12, None, scene_view, help_open);
+        let compact = render_scene(&table, 79, 23, None, nav.view, nav.help_scroll().is_some());
+        let narrow = render_scene(&table, 20, 12, None, nav.view, nav.help_scroll().is_some());
         assert!(!narrow.contains(HELP_LINES[1]));
         for wrapped in [
             "scroll details",
@@ -2589,85 +2234,43 @@ mod tests {
             );
         }
 
-        assert!(!handle_key_with_scope(
-            KeyCode::Char('?'),
+        assert!(!nav.key(KeyCode::Char('?'), &table, &shutdown));
+        assert!(!nav.key(KeyCode::Tab, &table, &shutdown));
+        assert_eq!(nav.selected.as_deref(), Some("fictional-terminal-20"));
+        assert!(!nav.key(KeyCode::Char('?'), &table, &shutdown));
+        let kitchen = render_scene(
             &table,
-            &mut selected,
-            &mut scene_view,
-            &mut help_open,
-            &mut Scope::default(),
-            &shutdown,
-        ));
-        assert!(!handle_key_with_scope(
-            KeyCode::Tab,
-            &table,
-            &mut selected,
-            &mut scene_view,
-            &mut help_open,
-            &mut Scope::default(),
-            &shutdown,
-        ));
-        assert_eq!(selected.as_deref(), Some("fictional-terminal-20"));
-        assert!(!handle_key_with_scope(
-            KeyCode::Char('?'),
-            &table,
-            &mut selected,
-            &mut scene_view,
-            &mut help_open,
-            &mut Scope::default(),
-            &shutdown,
-        ));
-        let kitchen = render_scene(&table, 80, 24, selected.as_deref(), scene_view, help_open);
+            80,
+            24,
+            nav.selected.as_deref(),
+            nav.view,
+            nav.help_scroll().is_some(),
+        );
         assert!(kitchen.contains("R recap"));
-        assert!(!handle_key_with_scope(
-            KeyCode::Char('?'),
-            &table,
-            &mut selected,
-            &mut scene_view,
-            &mut help_open,
-            &mut Scope::default(),
-            &shutdown,
-        ));
-        assert!(!handle_key_with_scope(
-            KeyCode::Char('f'),
-            &table,
-            &mut selected,
-            &mut scene_view,
-            &mut help_open,
-            &mut Scope::default(),
-            &shutdown,
-        ));
-        assert_eq!(scene_view, SceneView::Freezer);
-        assert!(!handle_key_with_scope(
-            KeyCode::Char('?'),
-            &table,
-            &mut selected,
-            &mut scene_view,
-            &mut help_open,
-            &mut Scope::default(),
-            &shutdown,
-        ));
+        assert!(!nav.key(KeyCode::Char('?'), &table, &shutdown));
+        assert!(!nav.key(KeyCode::Char('f'), &table, &shutdown));
+        assert_eq!(nav.view, SceneView::Freezer);
+        assert!(!nav.key(KeyCode::Char('?'), &table, &shutdown));
         for code in [
             KeyCode::Tab,
             KeyCode::BackTab,
             KeyCode::Char('b'),
             KeyCode::Char('f'),
         ] {
-            assert!(!handle_key_with_scope(
-                code,
-                &table,
-                &mut selected,
-                &mut scene_view,
-                &mut help_open,
-                &mut Scope::default(),
-                &shutdown,
-            ));
+            assert!(!nav.key(code, &table, &shutdown));
         }
-        assert_eq!(selected.as_deref(), Some("fictional-terminal-20"));
-        assert_eq!(scene_view, SceneView::Freezer);
+        assert_eq!(nav.selected.as_deref(), Some("fictional-terminal-20"));
+        assert_eq!(nav.view, SceneView::Freezer);
 
-        let freezer = render_scene(&table, 80, 24, selected.as_deref(), scene_view, help_open);
-        let freezer_fallback = render_scene(&table, 79, 23, selected.as_deref(), scene_view, false);
+        let freezer = render_scene(
+            &table,
+            80,
+            24,
+            nav.selection(),
+            nav.view,
+            nav.help_scroll().is_some(),
+        );
+        let freezer_fallback = render_scene(&table, 79, 23, nav.selection(), nav.view, false);
         assert!(freezer_fallback.contains("Freezer empty · no ended sessions"));
         assert!(!freezer_fallback.contains("example-cook"));
         assert!(!freezer_fallback.contains("tick "));
@@ -2692,64 +2295,31 @@ mod tests {
             "WORKING / ON THE FIRE"
         );
 
-        assert!(!handle_key_with_scope(
-            KeyCode::Esc,
-            &table,
-            &mut selected,
-            &mut scene_view,
-            &mut help_open,
-            &mut Scope::default(),
-            &shutdown,
-        ));
-        assert!(!help_open);
-        assert!(selected.is_some());
-        assert_eq!(scene_view, SceneView::Freezer);
+        assert!(!nav.key(KeyCode::Esc, &table, &shutdown));
+        assert!(!nav.help_scroll().is_some());
+        assert!(nav.selected.is_some());
+        assert_eq!(nav.view, SceneView::Freezer);
         assert!(!shutdown.is_cancelled());
-        assert!(!handle_key_with_scope(
-            KeyCode::Esc,
-            &table,
-            &mut selected,
-            &mut scene_view,
-            &mut help_open,
-            &mut Scope::default(),
-            &shutdown,
-        ));
-        assert_eq!(selected, None);
-        assert_eq!(scene_view, SceneView::Freezer);
-        assert!(!handle_key_with_scope(
-            KeyCode::Esc,
-            &table,
-            &mut selected,
-            &mut scene_view,
-            &mut help_open,
-            &mut Scope::default(),
-            &shutdown,
-        ));
-        assert_eq!(scene_view, SceneView::Kitchen);
-        assert!(handle_key_with_scope(
-            KeyCode::Esc,
-            &table,
-            &mut selected,
-            &mut scene_view,
-            &mut help_open,
-            &mut Scope::default(),
-            &shutdown,
-        ));
+        assert!(!nav.key(KeyCode::Esc, &table, &shutdown));
+        assert_eq!(nav.view, SceneView::Kitchen);
+        assert_eq!(nav.selection(), Some("fictional-terminal-20"));
+        assert!(!nav.key(KeyCode::Esc, &table, &shutdown));
+        assert_eq!(nav.selection(), None);
+        assert!(nav.key(KeyCode::Esc, &table, &shutdown));
         assert!(shutdown.is_cancelled());
 
         let quit = CancellationToken::new();
-        help_open = true;
-        assert!(handle_key_with_scope(
-            KeyCode::Char('q'),
-            &table,
-            &mut selected,
-            &mut scene_view,
-            &mut help_open,
-            &mut Scope::default(),
-            &quit,
-        ));
+        nav.key(KeyCode::Char('?'), &table, &quit);
+        assert!(nav.key(KeyCode::Char('q'), &table, &quit));
         assert!(quit.is_cancelled());
-        assert!(help_open);
+        assert!(nav.help_scroll().is_some());
+    }
+
+    #[test]
+    fn compact_and_wrapped_names_keep_whole_terminal_symbols() {
+        assert_eq!(compact_text("🧑‍🍳abcdef", 5), "🧑‍🍳…ef");
+        assert_eq!(compact_text("abcdef🧑‍🍳", 5), "ab…🧑‍🍳");
+        assert_eq!(wrap_text("焼🧑‍🍳e\u{301}x", 2), ["焼", "🧑‍🍳", "e\u{301}x"]);
     }
 
     #[test]
@@ -2765,18 +2335,18 @@ mod tests {
     #[test]
     fn status_copy_is_truthful_for_live_demo_and_source_failures() {
         assert_eq!(
-            status_lines(AppMode::Live, &SourceStatus::Connected, None, 1),
+            status_lines(AppMode::Live, &SourceStatus::Connected, 1),
             ("MISE — LIVE".into(), "Connected to Herdr".into())
         );
         assert_eq!(
-            status_lines(AppMode::Live, &SourceStatus::Connected, None, 0),
+            status_lines(AppMode::Live, &SourceStatus::Connected, 0),
             (
                 "MISE — LIVE".into(),
                 "Waiting for agents — start one in herdr · ? help".into()
             )
         );
         assert_eq!(
-            status_lines(AppMode::Demo, &SourceStatus::Timeout, None, 2),
+            status_lines(AppMode::Demo, &SourceStatus::Timeout, 2),
             (
                 "MISE — DEMO SERVICE".into(),
                 "Mock feed — Nothing here is real. Herdr did not respond in time · retry · ? help"
@@ -2792,7 +2362,6 @@ mod tests {
             status_lines(
                 AppMode::Demo,
                 &SourceStatus::UnsupportedProtocol,
-                Some(&diagnostic),
                 0,
             ),
             (
@@ -2816,14 +2385,9 @@ mod tests {
             next_action: "ensure terminal identities are unique, then retry".into(),
         };
         assert_eq!(
-            status_lines(
-                AppMode::Live,
-                &SourceStatus::IncompatibleResponse,
-                Some(&incompatible),
-                0,
-            ),
+            status_lines(AppMode::Live, &SourceStatus::IncompatibleResponse, 0,),
             (
-                "MISE — LIVE".into(),
+                "MISE — DISCONNECTED".into(),
                 "Herdr returned an incompatible response · run herdr-mise --diagnostic · ? help"
                     .into()
             )
@@ -2852,7 +2416,7 @@ mod tests {
         let mut terminal = Terminal::new(backend).unwrap();
         let now = time::macros::utc_datetime!(2026-08-13 12:02:05);
         terminal
-            .draw(|frame| draw_scoped(frame, &table, None, now, 9, None, 0, &Scope::default()))
+            .draw(|frame| draw_scoped(frame, &table, None, now, None, &Scope::default()))
             .unwrap();
         let text = buffer_text(&terminal);
         for expected in [
@@ -2915,7 +2479,7 @@ mod tests {
             label: Some("/srv/Kitchen One".into()),
         };
         terminal
-            .draw(|frame| draw_scoped(frame, &table, None, now, 0, None, 0, &scope))
+            .draw(|frame| draw_scoped(frame, &table, None, now, None, &scope))
             .unwrap();
         let output = buffer_text(&terminal);
         assert!(output.contains("Workspace: Kitchen One · 1 blocked elsewhere"));
@@ -2924,7 +2488,7 @@ mod tests {
 
         let mut narrow = Terminal::new(TestBackend::new(20, 24)).unwrap();
         narrow
-            .draw(|frame| draw_scoped(frame, &table, None, now, 0, None, 0, &scope))
+            .draw(|frame| draw_scoped(frame, &table, None, now, None, &scope))
             .unwrap();
         let narrow_output = buffer_text(&narrow);
         for expected in ["Workspace:", "Kitchen", "One", "blocked", "elsewhere"] {
@@ -2939,7 +2503,7 @@ mod tests {
             label: Some("Gone".into()),
         };
         terminal
-            .draw(|frame| draw_scoped(frame, &table, None, now, 0, None, 0, &unavailable))
+            .draw(|frame| draw_scoped(frame, &table, None, now, None, &unavailable))
             .unwrap();
         assert!(buffer_text(&terminal).contains("Workspace: Gone (unavailable)"));
         assert!(!buffer_text(&terminal).contains("Waiting for agents"));
@@ -2953,8 +2517,8 @@ mod tests {
         ))
         .unwrap();
         let feed = Feed::fixed(AppMode::Live, vec![]).await;
-        let mut changes = feed.subscribe();
-        feed.apply_normalized_for_test(
+        let (mut changes, _) = feed.subscribe_snapshot().await;
+        feed.apply_live(
             normalizer
                 .normalize_snapshot_value(raw.clone(), "2026-08-13T12:00:00Z")
                 .unwrap(),
@@ -2963,70 +2527,49 @@ mod tests {
         let mut table = AgentTable::default();
         table.apply(changes.recv().await.unwrap());
         let shutdown = CancellationToken::new();
-        let mut selected = None;
-        let mut view = SceneView::Kitchen;
-        let mut help_open = false;
-        let mut scope = Scope::default();
+        let mut nav = Navigation::default();
 
         for expected in ["scope-workspace-empty", "scope-workspace-one"] {
-            assert!(!handle_key_with_scope(
-                KeyCode::Char('w'),
-                &table,
-                &mut selected,
-                &mut view,
-                &mut help_open,
-                &mut scope,
-                &shutdown,
-            ));
-            assert_eq!(scope.id.as_deref(), Some(expected));
+            assert!(!nav.key(KeyCode::Char('w'), &table, &shutdown));
+            assert_eq!(nav.scope.id.as_deref(), Some(expected));
         }
-        assert_eq!(table.blocked_elsewhere(scope.id.as_deref()), 1);
+        assert_eq!(table.blocked_elsewhere(nav.scope.id.as_deref()), 1);
 
         let now = time::macros::utc_datetime!(2026-08-13 12:02:05);
         let mut scene_terminal = Terminal::new(TestBackend::new(110, 40)).unwrap();
         scene_terminal
             .draw(|frame| {
-                scene::draw_view_scoped(
-                    frame,
-                    &table,
-                    None,
-                    now,
-                    0,
-                    super::super::canvas::ColorMode::Xterm256,
-                    true,
-                    None,
-                    0,
-                    SceneView::Kitchen,
-                    false,
-                    false,
-                    &scope,
-                )
+                let mut screen = Screen::sample(&table, &nav);
+                screen.now = now;
+                screen.draw(frame);
             })
             .unwrap();
         let scene_output = buffer_text(&scene_terminal);
-        assert!(scene_output.contains("Workspace: duplicate (aceone) · 1 blocked elsewhere"));
+        assert!(scene_output
+            .contains("Workspace: duplicate (scope-workspace-one) · 1 blocked elsewhere"));
         assert!(scene_output.contains("scope-working"));
-        assert!(scene_output.contains("‼ BLOCKED  scope-blocked"));
+        assert!(scene_output.contains("a all · b next blocked"));
+        assert!(!scene_output.contains("scope-blocked"));
 
         let mut terminal = Terminal::new(TestBackend::new(110, 24)).unwrap();
         terminal
-            .draw(|frame| draw_scoped(frame, &table, None, now, 0, None, 0, &scope))
+            .draw(|frame| draw_scoped(frame, &table, None, now, None, &nav.scope))
             .unwrap();
         let output = buffer_text(&terminal);
-        assert!(output.contains("Workspace: duplicate (aceone) · 1 blocked elsewhere"));
+        assert!(output.contains("Workspace: duplicate (scope-workspace-one) · 1 blocked elsewhere"));
         assert!(output.contains("scope-work"));
         assert!(!output.contains("scope-blocked"));
 
         raw["workspaces"][0]["label"] = "renamed".into();
-        feed.apply_normalized_for_test(
+        feed.apply_live(
             normalizer
                 .normalize_snapshot_value(raw.clone(), "2026-08-13T12:00:01Z")
                 .unwrap(),
         )
         .await;
         table.apply(changes.recv().await.unwrap());
-        reconcile_scope(&mut scope, &table);
-        assert_eq!(scope.label.as_deref(), Some("renamed"));
+        reconcile_scope(&mut nav.scope, &table);
+        assert_eq!(nav.scope.label.as_deref(), Some("renamed"));
 
         raw["workspaces"] = serde_json::json!([
             raw["workspaces"][1].clone(),
@@ -3043,7 +2586,7 @@ mod tests {
                 "agent_status": "working"
             }
         ]);
-        feed.apply_normalized_for_test(
+        feed.apply_live(
             normalizer
                 .normalize_snapshot_value(raw, "2026-08-13T12:00:02Z")
                 .unwrap(),
@@ -3051,24 +2594,16 @@ mod tests {
         .await;
         table.apply(changes.recv().await.unwrap());
         table.apply(changes.recv().await.unwrap());
-        reconcile_scope(&mut scope, &table);
+        reconcile_scope(&mut nav.scope, &table);
         terminal
-            .draw(|frame| draw_scoped(frame, &table, None, now, 0, None, 0, &scope))
+            .draw(|frame| draw_scoped(frame, &table, None, now, None, &nav.scope))
             .unwrap();
         let output = buffer_text(&terminal);
         assert!(output.contains("Workspace: renamed (unavailable) · 1 blocked elsewhere"));
         assert!(!output.contains("scope-new"));
 
-        assert!(!handle_key_with_scope(
-            KeyCode::Char('a'),
-            &table,
-            &mut selected,
-            &mut view,
-            &mut help_open,
-            &mut scope,
-            &shutdown,
-        ));
-        assert_eq!(scope, Scope::default());
+        assert!(!nav.key(KeyCode::Char('a'), &table, &shutdown));
+        assert_eq!(nav.scope, Scope::default());
         assert_eq!(table.scoped_agents(None).count(), 2);
     }
 
@@ -3086,14 +2621,9 @@ mod tests {
         demo.apply(AgentStateEvent::Delta {
             version: 1,
             mode: AppMode::Demo,
-            operation: DeltaOperation::Upsert,
-            agent: Some(record("finished", AgentState::Ended)),
-            agent_id: None,
+            operation: DeltaOperation::upsert(record("finished", AgentState::Ended)),
         });
-        let mut mismatches = Vec::new();
-        if let Err(error) = golden_result("demo", &demo, Some("HTTP 127.0.0.1:8686 unavailable")) {
-            mismatches.push(error);
-        }
+        check_screen("demo", &demo, Some(":8686 busy"));
 
         let mut live = AgentTable::default();
         live.apply(AgentStateEvent::Snapshot {
@@ -3104,9 +2634,7 @@ mod tests {
             agents: vec![record("blocked", AgentState::Blocked)],
             workspaces: None,
         });
-        if let Err(error) = golden_result("live-blocked", &live, None) {
-            mismatches.push(error);
-        }
+        check_screen("live-blocked", &live, None);
 
         let mut waiting = AgentTable::default();
         waiting.apply(AgentStateEvent::Snapshot {
@@ -3117,16 +2645,11 @@ mod tests {
             agents: vec![],
             workspaces: None,
         });
-        if let Err(error) = golden_result("waiting", &waiting, None) {
-            mismatches.push(error);
-        }
+        check_screen("waiting", &waiting, None);
 
         let mut unsupported = AgentTable::default();
         unsupported.apply(fixture("snapshot-demo-unsupported.v1.json"));
-        if let Err(error) = golden_result("unsupported", &unsupported, None) {
-            mismatches.push(error);
-        }
-        assert!(mismatches.is_empty(), "{}", mismatches.join("\n\n"));
+        check_screen("unsupported", &unsupported, None);
     }
 
     #[test]
@@ -3141,9 +2664,7 @@ mod tests {
                     &AgentTable::default(),
                     Some("bind warning"),
                     now,
-                    7,
                     None,
-                    0,
                     &Scope::default(),
                 )
             })
@@ -3171,7 +2692,7 @@ mod tests {
             let backend = TestBackend::new(width, height);
             let mut terminal = Terminal::new(backend).unwrap();
             terminal
-                .draw(|frame| draw_scoped(frame, &table, None, now, 7, None, 0, &Scope::default()))
+                .draw(|frame| draw_scoped(frame, &table, None, now, None, &Scope::default()))
                 .unwrap();
             let rendered = terminal
                 .backend()
@@ -3207,8 +2728,13 @@ mod tests {
             }
 
             let mut freezer = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let nav = navigation(SceneView::Freezer, None);
+            let mut screen = Screen::sample(&table, &nav);
+            screen.capabilities.scene_supported = false;
             freezer
-                .draw(|frame| draw_freezer_scoped(frame, &table, None, now, None))
+                .draw(|frame| {
+                    screen.draw(frame);
+                })
                 .unwrap();
             let freezer = freezer
                 .backend()
@@ -3287,9 +2813,7 @@ mod tests {
                     &table,
                     None,
                     UtcDateTime::now(),
-                    0,
                     Some("agent-02"),
-                    0,
                     &Scope::default(),
                 )
             })
@@ -3330,20 +2854,12 @@ mod tests {
             let mut hits = Vec::new();
             terminal
                 .draw(|frame| {
-                    hits = scene::draw_view_scoped_with_hits(
+                    hits = scene::tests::draw_scoped_fixture(
                         frame,
                         table,
                         None,
-                        time::macros::utc_datetime!(2026-08-13 12:00:00),
-                        0,
-                        super::super::canvas::ColorMode::Xterm256,
-                        true,
-                        None,
-                        0,
-                        SceneView::Kitchen,
-                        false,
-                        false,
                         scope,
+                        time::macros::utc_datetime!(2026-08-13 12:00:00),
                     );
                 })
                 .unwrap();
@@ -3408,20 +2924,12 @@ mod tests {
         let mut hits = Vec::new();
         terminal
             .draw(|frame| {
-                hits = scene::draw_view_scoped_with_hits(
+                hits = scene::tests::draw_scoped_fixture(
                     frame,
                     table,
-                    None,
-                    time::macros::utc_datetime!(2026-08-13 12:00:00),
-                    0,
-                    super::super::canvas::ColorMode::Xterm256,
-                    true,
                     selected,
-                    0,
-                    SceneView::Kitchen,
-                    false,
-                    false,
                     &Scope::default(),
+                    time::macros::utc_datetime!(2026-08-13 12:00:00),
                 );
             })
             .unwrap();
@@ -3442,20 +2950,12 @@ mod tests {
         let feed = Feed::fixed(AppMode::Live, normalized.agents).await;
         let mut table = AgentTable::default();
         table.apply(feed.snapshot().await);
-        let mut selected = None;
-        assert!(!handle_key_with_scope(
-            KeyCode::Tab,
-            &table,
-            &mut selected,
-            &mut SceneView::Kitchen,
-            &mut false,
-            &mut Scope::default(),
-            &CancellationToken::new(),
-        ));
+        let mut nav = Navigation::default();
+        assert!(!nav.key(KeyCode::Tab, &table, &CancellationToken::new()));
         for (width, height) in [(120, 42), (80, 24), (79, 23), (66, 18), (60, 12)] {
             let (plain, plain_hits) = render_with_hits(&table, width, height, None);
             let (selected_buffer, selected_hits) =
-                render_with_hits(&table, width, height, selected.as_deref());
+                render_with_hits(&table, width, height, nav.selected.as_deref());
             assert_eq!(plain_hits, selected_hits, "{width}x{height}");
             for hit in plain_hits.iter().filter(|hit| hit.table_row) {
                 for x in hit.area.x + 2..hit.area.right() {
@@ -3472,16 +2972,8 @@ mod tests {
                 .iter()
                 .any(|cell| cell.symbol() == ">"));
         }
-        handle_key_with_scope(
-            KeyCode::BackTab,
-            &table,
-            &mut selected,
-            &mut SceneView::Kitchen,
-            &mut false,
-            &mut Scope::default(),
-            &CancellationToken::new(),
-        );
-        assert!(selected.is_some());
+        nav.key(KeyCode::BackTab, &table, &CancellationToken::new());
+        assert!(nav.selected.is_some());
     }
 
     #[test]
@@ -3492,8 +2984,8 @@ mod tests {
         assert_eq!(rows.len(), 2);
         let line = |y| (0..60).map(|x| buffer[(x, y)].symbol()).collect::<String>();
         assert!(line(rows[0].area.y - 1).contains("AGENT"));
-        assert!(line(rows[0].area.y).contains("scop…king"));
-        assert!(line(rows[1].area.y).contains("scop…cked"));
+        assert!(line(rows[0].area.y).contains("scope…orking"));
+        assert!(line(rows[1].area.y).contains("scope…locked"));
         let mut selected = None;
         let click = |hit: &super::super::HitRegion| MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
@@ -3534,14 +3026,73 @@ mod tests {
             empty.apply(AgentStateEvent::Delta {
                 version: 2,
                 mode: AppMode::Live,
-                operation: DeltaOperation::Remove,
-                agent: None,
-                agent_id: Some(id),
+                operation: DeltaOperation::Remove { agent_id: id },
             });
         }
         let (_, cleared) = render_with_hits(&empty, 120, 42, None);
         handle_mouse(click(scene_row), &cleared, &mut selected, false);
         assert_eq!(selected.as_deref(), Some(scene_row.agent_id.as_str()));
+    }
+
+    #[test]
+    fn live_rows_take_priority_over_the_recent_endings_preview() {
+        let mut table = normalized_table("snapshot-herdr-0.8.0-p19.json");
+        for id in ["old", "older", "oldest"] {
+            apply_upsert(&mut table, record(id, AgentState::Ended));
+        }
+        let selected = table.agents().next().unwrap().id.as_str();
+        for (width, height) in [(182, 10), (50, 10), (60, 12), (110, 24)] {
+            let (buffer, hits) = render_with_hits(&table, width, height, Some(selected));
+            let row = hits
+                .iter()
+                .find(|hit| hit.table_row && hit.agent_id == selected)
+                .unwrap_or_else(|| panic!("no live row at {width}x{height}: {buffer:?}"));
+            let text = (0..width)
+                .map(|x| buffer[(x, row.area.y)].symbol())
+                .collect::<String>();
+            assert!(
+                text.contains(">!") && text.contains("BLOCKED"),
+                "{width}x{height}: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn narrow_table_has_readable_names_panes_and_complete_status_words() {
+        let mut table = normalized_table("snapshot-herdr-0.8.2-p20.json");
+        let mut cook = table.agents().next().unwrap().clone();
+        cook.pane_id = Some("pane-28".into());
+        cook.agent_kind = None;
+        cook.name = "Codex".into();
+        apply_upsert(&mut table, cook);
+        for width in 20..=80 {
+            let (buffer, hits) = render_with_hits(&table, width, 18, None);
+            let row = hits.iter().find(|hit| hit.table_row).unwrap().area.y;
+            let text = (0..width)
+                .map(|x| buffer[(x, row)].symbol())
+                .collect::<String>();
+            let headings = (0..width)
+                .map(|x| buffer[(x, row - 1)].symbol())
+                .collect::<String>();
+            if width >= 26 {
+                assert!(text.contains("pane-28"), "{width}: {text}");
+            }
+            for field in ["Codex", "WORKING"] {
+                assert!(text.contains(field), "{width}: {text}");
+            }
+            assert!(
+                !text.contains("WORKING /") || text.contains("WORKING / ON THE FIRE"),
+                "{width}: {text}"
+            );
+            assert!(
+                !text.contains("Una…") && !text.contains("U…le"),
+                "{width}: {text}"
+            );
+            assert!(
+                !headings.contains("ELAP") || headings.contains("ELAPSED"),
+                "{width}: {headings}"
+            );
+        }
     }
 
     #[test]
@@ -3555,8 +3106,8 @@ mod tests {
             "PANE",
             "WORKSPACE",
             "STATE",
-            "exam…cook",
-            "WORKING / O",
+            "example-cook",
+            "WORKING",
             "ELAPSED",
         ] {
             assert!(
@@ -3578,7 +3129,8 @@ mod tests {
             .map(|cell| cell.symbol())
             .collect();
         assert!(blocked_text.contains(">! "), "{blocked_text}");
-        assert!(blocked_text.contains("BLOCKED /"));
+        assert!(blocked_text.contains("BLOCKED"));
+        assert!(!blocked_text.contains("BLOCKED /"));
         assert!(blocked_text.contains("ELAPSED"));
 
         let mut first = table.agents().next().unwrap().clone();
@@ -3668,6 +3220,32 @@ mod tests {
     }
 
     #[test]
+    fn freezer_preserves_an_unknown_final_state_and_unavailable_tickets_through_replay() {
+        let mut table = AgentTable::default();
+        table.apply(fixture("snapshot-provenance.v1.json"));
+        let mut ended = table
+            .agents()
+            .find(|a| a.id == "fictional-unknown")
+            .unwrap()
+            .clone();
+        ended.state = AgentState::Ended;
+        apply_upsert(&mut table, ended.clone());
+        apply_upsert(&mut table, ended);
+        assert_eq!(table.board().len(), 1);
+        let text = render_scene(
+            &table,
+            79,
+            23,
+            Some(&table.board()[0].lifetime_id),
+            SceneView::Freezer,
+            false,
+        );
+        assert!(!text.contains("IDLE / PREPPING"), "{text}");
+        assert!(text.contains("UNKNOWN"), "{text}");
+        assert!(text.contains("Tickets: Unavailable"), "{text}");
+    }
+
+    #[test]
     fn stats_table_preserves_truthful_modes_without_color() {
         let mut table = AgentTable::default();
         table.apply(fixture("snapshot-provenance.v1.json"));
@@ -3679,9 +3257,7 @@ mod tests {
                     &table,
                     None,
                     UtcDateTime::now(),
-                    0,
                     Some("fictional-unknown"),
-                    0,
                     &Scope::default(),
                 )
             })

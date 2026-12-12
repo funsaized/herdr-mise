@@ -25,13 +25,6 @@ export interface SceneLayout {
   pageIndex: number;
   pageCount: number;
   visibleIds: readonly string[];
-  pagerLayout: "standard" | "narrow" | "short";
-}
-export interface StationVisualMetrics {
-  cookHeight: number;
-  counterHeight: number;
-  labelFontSize: number;
-  stationBottom: number;
 }
 export interface FreezerLayout {
   room: Rect;
@@ -41,7 +34,7 @@ export interface FreezerLayout {
   frost: readonly Rect[];
   emptyPill: Rect;
   floor: Rect;
-  spirits: readonly (Rect & { id: string })[];
+  spirits: readonly (Rect & { id: number })[];
   totalSpirits: number;
 }
 export function columnCount(count: number) {
@@ -52,10 +45,7 @@ export function columnCount(count: number) {
 }
 
 export function stationSlotCapacity(count: number) {
-  if (count <= 2) return Math.max(0, count);
-  if (count <= 6) return 6;
-  if (count <= 12) return 12;
-  return Math.ceil(count / 6) * 6;
+  return count <= 2 ? Math.max(0, count) : Math.ceil(count / 6) * 6;
 }
 
 export function reconcileStationSlots(
@@ -63,179 +53,137 @@ export function reconcileStationSlots(
   liveIds: readonly string[],
 ): (string | null)[] {
   const capacity = stationSlotCapacity(liveIds.length),
-    live = new Set(liveIds),
-    seen = new Set<string>();
+    remaining = new Set(liveIds),
+    slots = previous.map((id) =>
+      id !== null && remaining.delete(id) ? id : null,
+    );
   if (previous.length !== capacity) {
-    const ordered: string[] = [];
-    for (const id of [...previous, ...liveIds])
-      if (id !== null && live.has(id) && !seen.has(id)) {
-        seen.add(id);
-        ordered.push(id);
-      }
-    return [...ordered, ...Array<null>(capacity).fill(null)].slice(0, capacity);
+    const compact = slots.filter((id) => id !== null);
+    return [
+      ...compact,
+      ...remaining,
+      ...Array<null>(capacity - compact.length - remaining.size).fill(null),
+    ];
   }
-
-  const slots = previous.map((id) => {
-    if (id === null || !live.has(id) || seen.has(id)) return null;
-    seen.add(id);
-    return id;
-  });
-  for (const id of liveIds) {
-    if (seen.has(id)) continue;
-    slots[slots.indexOf(null)] = id;
-    seen.add(id);
-  }
-  return slots;
+  const newcomers = remaining.values();
+  return slots.map((id) => id ?? newcomers.next().value ?? null);
 }
+
 export function computeLayout(
   width: number,
   height: number,
   ids: readonly (string | null)[],
   requestedPage = 0,
 ): SceneLayout {
-  // Favor readable pixel clusters at laptop-height viewports. The former floor()
-  // dropped 1280x633 to 3px units, leaving almost half the floor unoccupied.
-  const unit = Math.max(
-    3,
-    Math.floor(Math.min(width / 300, height / 185) + 0.75),
-  );
-  const sceneWidth = width / unit,
-    sceneHeight = height / unit;
-  const wallHeight = Math.min(56, Math.max(42, sceneHeight * 0.3));
-  const occupiedIds = ids.filter((id): id is string => id !== null),
-    slotCount = ids.length,
-    sparse = slotCount <= 2,
-    passWidth = Math.min(
-      sparse ? tokens.scene.layout.sparsePassWidth : 132,
-      sceneWidth * 0.52,
-    );
-  const preferredColumns = columnCount(Math.max(1, slotCount)),
-    preferredRows = Math.max(
-      1,
-      Math.ceil(Math.max(1, slotCount) / preferredColumns),
+  const t = tokens.scene.layout;
+  // The controls and pager share one edge. A station always has the full
+  // space between that edge and the serving counter, including on page one.
+  const minWall = 37,
+    // The pass ends 21 units below the wall. Standing hats reach six
+    // units above the station, or nine for a large solo cook.
+    sparse = ids.length <= 2,
+    passSpace = sparse ? 35 : 32,
+    room = height - t.pagerReservedHeight,
+    unit = Math.max(
+      room < 3 * (minWall + passSpace + t.stationHeight) ? 2 : 3,
+      Math.floor(Math.min(width / 300, height / 185) + 0.75),
     ),
-    banquet = slotCount > 6,
-    gridTop = wallHeight + 25,
-    sparseScaleFits =
-      sceneHeight - gridTop - 4 >=
-        tokens.scene.layout.stationHeight * tokens.scene.layout.sparseScale &&
-      sceneWidth - tokens.scene.layout.stationGridHorizontalInset >=
-        tokens.scene.layout.stationWidth * tokens.scene.layout.sparseScale,
+    sceneWidth = width / unit,
+    preferred = columnCount(ids.length),
+    banquet = ids.length > 6,
+    available = room / unit - passSpace,
+    gridWidth = sceneWidth - t.stationGridHorizontalInset,
+    occupiedIds = ids.filter((id): id is string => id !== null),
+    passWidth = Math.min(sparse ? t.sparsePassWidth : 132, sceneWidth * 0.52),
+    // A bigger cook needs room both at the station and at the pass.
+    passTop = 3,
+    largeWall = Math.max(
+      minWall,
+      t.pagerReservedHeight / unit +
+        t.blocked.cookHeight * t.sparseScale -
+        passTop -
+        t.blocked.cookY,
+    ),
+    labelSpace = unit === 2 ? 42 : 30,
+    rowHeight = (scale: number) =>
+      Math.max(t.stationHeight * scale, 36 * scale + labelSpace / unit),
     scale = banquet
-      ? tokens.scene.layout.banquetScale
-      : sparse && sparseScaleFits
-        ? tokens.scene.layout.sparseScale
+      ? t.banquetScale
+      : sparse &&
+          available - largeWall >= rowHeight(t.sparseScale) &&
+          gridWidth >=
+            t.stationWidth * t.sparseScale * preferred +
+              t.stationGutter * (preferred - 1)
+        ? t.sparseScale
         : 1,
-    gutter = banquet ? 0 : tokens.scene.layout.stationGutter;
-  const fullAvailableHeight = Math.max(
-    tokens.scene.layout.stationHeight * scale,
-    sceneHeight - gridTop - 4,
-  );
-  const preferredCellHeight = Math.min(
-      banquet
-        ? tokens.scene.layout.banquetStationHeight
-        : tokens.scene.layout.stationHeight * scale,
-      fullAvailableHeight / preferredRows,
-    ),
-    preferredCellWidth = Math.min(
-      tokens.scene.layout.stationMaxWidth * scale,
-      (sceneWidth -
-        tokens.scene.layout.stationGridHorizontalInset -
-        gutter * (preferredColumns - 1)) /
-        preferredColumns,
-    ),
-    minimumWidth = tokens.scene.layout.stationWidth * scale,
-    minimumHeight = tokens.scene.layout.stationHeight * scale,
-    paged =
-      slotCount > 0 &&
-      (preferredCellWidth < minimumWidth ||
-        preferredCellHeight < minimumHeight),
-    pagerLayout =
-      width < tokens.scene.layout.compactPagerMinWidth
-        ? "narrow"
-        : height <= tokens.scene.layout.compactPagerMaxHeight
-          ? "short"
-          : "standard",
-    pagerReservedHeight =
-      pagerLayout === "short"
-        ? tokens.scene.layout.compactPagerReservedHeight
-        : tokens.scene.layout.pagerReservedHeight,
-    stationGridTop = paged
-      ? Math.min(
-          gridTop,
-          sceneHeight - pagerReservedHeight / unit - minimumHeight,
-        )
-      : gridTop,
-    availableHeight = Math.max(
-      minimumHeight,
-      sceneHeight - stationGridTop - (paged ? pagerReservedHeight / unit : 4),
-    ),
-    pageColumns = Math.max(
+    gutter = banquet ? 0 : t.stationGutter,
+    maxColumns = Math.max(
       1,
       Math.min(
-        tokens.scene.layout.maxStationColumns,
-        Math.floor(
-          (sceneWidth -
-            tokens.scene.layout.stationGridHorizontalInset +
-            gutter) /
-            (minimumWidth + gutter),
-        ),
+        t.maxStationColumns,
+        Math.floor((gridWidth + gutter) / (t.stationWidth * scale + gutter)),
       ),
     ),
-    pageRows = Math.max(1, Math.floor(availableHeight / minimumHeight)),
-    capacity = paged ? pageColumns * pageRows : Math.max(1, occupiedIds.length),
+    minRow = rowHeight(scale),
+    maxRows = Math.max(1, Math.floor((available - minWall) / minRow)),
+    paged = preferred > maxColumns || ids.length > preferred * maxRows,
+    capacity = paged ? maxColumns * maxRows : Math.max(1, occupiedIds.length),
     pageCount = Math.max(1, Math.ceil(occupiedIds.length / capacity)),
     pageIndex = Math.max(0, Math.min(Math.trunc(requestedPage), pageCount - 1)),
     visibleIds = occupiedIds.slice(
       pageIndex * capacity,
       (pageIndex + 1) * capacity,
     ),
+    slots = paged ? visibleIds : ids,
     columns = paged
-      ? Math.min(pageColumns, Math.max(1, visibleIds.length))
-      : preferredColumns,
-    rows = paged
-      ? Math.max(1, Math.ceil(visibleIds.length / columns))
-      : Math.max(1, Math.ceil(Math.max(1, slotCount) / columns));
-  const cellHeight = Math.min(
-    banquet
-      ? tokens.scene.layout.banquetStationHeight
-      : (paged
-          ? tokens.scene.layout.pagedStationHeight
-          : tokens.scene.layout.stationHeight) * scale,
-    availableHeight / rows,
-  );
-  const cellWidth = Math.min(
-    tokens.scene.layout.stationMaxWidth * scale,
-    (sceneWidth -
-      tokens.scene.layout.stationGridHorizontalInset -
-      gutter * (columns - 1)) /
-      columns,
-  );
-  const gridWidth = cellWidth * columns + gutter * (columns - 1);
-  const left = (sceneWidth - gridWidth) / 2,
-    originTop = paged ? stationGridTop : gridTop;
-  const stations = (paged ? visibleIds : ids).flatMap((id, index) =>
-    id === null
-      ? []
-      : [
-          {
-            id,
-            row: Math.floor(index / columns),
-            column: index % columns,
-            scale,
-            x: (left + (index % columns) * (cellWidth + gutter)) * unit,
-            y: (originTop + Math.floor(index / columns) * cellHeight) * unit,
-            width: cellWidth * unit,
-            height: cellHeight * unit,
-          },
-        ],
-  );
+      ? Math.min(maxColumns, Math.max(1, slots.length))
+      : preferred,
+    rows = Math.max(1, Math.ceil(slots.length / columns)),
+    // Fit the rows before spending any spare room on the back wall.
+    gridRows = paged ? maxRows : rows,
+    wallHeight = Math.max(
+      scale > 1 ? largeWall : minWall,
+      Math.min(56, (room / unit) * 0.29, available - gridRows * minRow),
+    ),
+    gridTop = wallHeight + passSpace,
+    cellHeight = Math.min(
+      Math.max(minRow, t.maxStationHeight * scale),
+      (available - wallHeight) / gridRows,
+    ),
+    cellWidth = Math.min(
+      t.stationMaxWidth * scale,
+      (gridWidth - gutter * (columns - 1)) / columns,
+    ),
+    left = (sceneWidth - cellWidth * columns - gutter * (columns - 1)) / 2,
+    // Share exact edges for drawing and clicks. Half pixels preserve
+    // the width of a 1.5× station when the base unit is odd.
+    edge = (value: number) => Math.round(value * unit * 2) / 2,
+    columnLeft = (column: number) => edge(left + column * (cellWidth + gutter)),
+    rowTop = (row: number) => edge(gridTop + row * cellHeight);
+  const stations: StationLayout[] = [];
+  slots.forEach((id, index) => {
+    if (id === null) return;
+    const row = Math.floor(index / columns),
+      column = index % columns,
+      x = columnLeft(column),
+      y = rowTop(row);
+    stations.push({
+      id,
+      row,
+      column,
+      scale,
+      x,
+      y,
+      width: columnLeft(column + 1) - x - gutter * unit,
+      height: rowTop(row + 1) - y,
+    });
+  });
   return {
     unit,
     wall: { x: 0, y: 0, width, height: wallHeight * unit },
     pass: {
       x: ((sceneWidth - passWidth) * unit) / 2,
-      y: (wallHeight + 3) * unit,
+      y: (wallHeight + passTop) * unit,
       width: passWidth * unit,
       height: 18 * unit,
     },
@@ -248,26 +196,16 @@ export function computeLayout(
     pageIndex,
     pageCount,
     visibleIds,
-    pagerLayout,
   };
 }
-export function stationVisualMetrics(
-  layout: SceneLayout,
-  station: StationLayout,
-): StationVisualMetrics {
-  const u = layout.unit * station.scale;
-  return {
-    cookHeight: 25 * u,
-    counterHeight: 13.5 * u,
-    labelFontSize: Math.max(10, 2.5 * u),
-    stationBottom: station.y + station.height,
-  };
+export function stationNameSize(unit: number) {
+  return Math.max(10, 2.5 * unit);
 }
 
 export function computeFreezerLayout(
   width: number,
   height: number,
-  boardIds: readonly string[],
+  boardIds: readonly number[],
 ): FreezerLayout {
   const freezer = tokens.freezer,
     frame = Math.max(

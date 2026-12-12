@@ -49,10 +49,23 @@ pub struct SourceDiagnostic {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(
+    tag = "operation",
+    rename_all = "lowercase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
 pub enum DeltaOperation {
-    Upsert,
-    Remove,
+    Upsert { agent: Box<AgentRecord> },
+    Remove { agent_id: String },
+}
+
+impl DeltaOperation {
+    pub fn upsert(agent: AgentRecord) -> Self {
+        Self::Upsert {
+            agent: Box::new(agent),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -86,6 +99,16 @@ pub struct AgentRecord {
     pub session: SessionStats,
 }
 
+impl AgentRecord {
+    pub fn observed_state(&self) -> Option<&AgentState> {
+        (self.state_known != Some(false)).then_some(&self.state)
+    }
+
+    pub fn is_blocked(&self) -> bool {
+        self.observed_state() == Some(&AgentState::Blocked)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceRecord {
@@ -94,12 +117,15 @@ pub struct WorkspaceRecord {
 }
 
 impl SessionStats {
+    pub fn observed_tickets(&self) -> Option<u64> {
+        self.tickets_available
+            .unwrap_or(self.tickets > 0)
+            .then_some(self.tickets)
+    }
+
     pub fn tickets_text(&self) -> String {
-        if self.tickets_available.unwrap_or(self.tickets > 0) {
-            self.tickets.to_string()
-        } else {
-            "Unavailable".into()
-        }
+        self.observed_tickets()
+            .map_or_else(|| "Unavailable".into(), |n| n.to_string())
     }
 }
 
@@ -123,50 +149,62 @@ pub enum AgentStateEvent {
     Delta {
         version: u8,
         mode: AppMode,
+        #[serde(flatten)]
         operation: DeltaOperation,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        agent: Option<AgentRecord>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        agent_id: Option<String>,
     },
     Heartbeat {
         version: u8,
     },
 }
 
+impl AgentStateEvent {
+    pub(crate) fn disconnected(&self) -> bool {
+        matches!(self, Self::Snapshot { mode: AppMode::Live, source_status, .. }
+            if *source_status != SourceStatus::Connected)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::AgentStateEvent;
     use serde_json::Value;
-    use std::{fs, path::PathBuf};
+    use std::fs;
 
-    fn protocol_dir() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../protocol")
+    fn schema() -> jsonschema::Validator {
+        let schema: Value = serde_json::from_str(include_str!(
+            "../../protocol/schema/agent-state-event.v1.schema.json"
+        ))
+        .unwrap();
+        jsonschema::validator_for(&schema).unwrap()
+    }
+
+    #[test]
+    fn deltas_require_exactly_the_payload_for_their_operation() {
+        let upsert: Value =
+            serde_json::from_str(include_str!("../../protocol/fixtures/delta-upsert.v1.json"))
+                .unwrap();
+        for operation in ["upsert", "remove"] {
+            let mut event = serde_json::json!({"version":1, "type":"delta", "mode":"live", "operation":operation});
+            assert!(serde_json::from_value::<AgentStateEvent>(event.clone()).is_err());
+            event["agent"] = upsert["agent"].clone();
+            event["agentId"] = "agent-01".into();
+            assert!(serde_json::from_value::<AgentStateEvent>(event).is_err());
+        }
     }
 
     #[test]
     fn golden_fixtures_validate_and_round_trip() {
-        let schema_value: Value = serde_json::from_str(
-            &fs::read_to_string(protocol_dir().join("schema/agent-state-event.v1.schema.json"))
-                .expect("read schema"),
-        )
-        .expect("parse schema");
-        let schema = jsonschema::validator_for(&schema_value).expect("compile schema");
-
-        for name in [
-            "snapshot.v1.json",
-            "snapshot-provenance.v1.json",
-            "snapshot-demo-unsupported.v1.json",
-            "snapshot-workspaces.v1.json",
-            "delta-upsert.v1.json",
-            "delta-remove.v1.json",
-            "heartbeat.v1.json",
-        ] {
-            let value: Value = serde_json::from_str(
-                &fs::read_to_string(protocol_dir().join("fixtures").join(name))
-                    .expect("read fixture"),
-            )
-            .expect("parse fixture");
+        let schema = schema();
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../protocol/fixtures");
+        let mut checked = 0;
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_str().unwrap();
+            if !name.ends_with(".v1.json") {
+                continue;
+            }
+            let value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            checked += 1;
             assert!(
                 schema.is_valid(&value),
                 "{name} must match the shared schema"
@@ -179,25 +217,15 @@ mod tests {
                 "{name}"
             );
         }
+        assert!(checked > 0, "expected Feed v1 fixtures");
     }
 
     #[test]
-    fn golden_fixture_schema_rejects_unknown_properties() {
-        let schema_value: Value = serde_json::from_str(
-            &fs::read_to_string(protocol_dir().join("schema/agent-state-event.v1.schema.json"))
-                .expect("read schema"),
-        )
-        .expect("parse schema");
-        let schema = jsonschema::validator_for(&schema_value).expect("compile schema");
-        let fixture: Value = serde_json::from_str(
-            &fs::read_to_string(protocol_dir().join("fixtures/snapshot.v1.json"))
-                .expect("read fixture"),
-        )
-        .expect("parse fixture");
-        assert!(
-            schema.is_valid(&fixture),
-            "golden fixture must match schema"
-        );
+    fn schema_rejects_unknown_properties_wrong_version_and_missing_agents() {
+        let schema = schema();
+        let fixture: Value =
+            serde_json::from_str(include_str!("../../protocol/fixtures/snapshot.v1.json")).unwrap();
+        assert!(schema.is_valid(&fixture));
 
         let mut unknown_top_level = fixture.clone();
         unknown_top_level["unknown"] = Value::Bool(true);
@@ -206,25 +234,6 @@ mod tests {
         let mut unknown_agent = fixture.clone();
         unknown_agent["agents"][0]["unknown"] = Value::Bool(true);
         assert!(!schema.is_valid(&unknown_agent));
-    }
-
-    #[test]
-    fn golden_fixture_schema_rejects_invalid_version_and_missing_agents() {
-        let schema_value: Value = serde_json::from_str(
-            &fs::read_to_string(protocol_dir().join("schema/agent-state-event.v1.schema.json"))
-                .expect("read schema"),
-        )
-        .expect("parse schema");
-        let schema = jsonschema::validator_for(&schema_value).expect("compile schema");
-        let fixture: Value = serde_json::from_str(
-            &fs::read_to_string(protocol_dir().join("fixtures/snapshot.v1.json"))
-                .expect("read fixture"),
-        )
-        .expect("parse fixture");
-        assert!(
-            schema.is_valid(&fixture),
-            "golden fixture must match schema"
-        );
 
         let mut invalid_version = fixture.clone();
         invalid_version["version"] = Value::String("1".to_owned());

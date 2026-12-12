@@ -89,9 +89,6 @@ async function openProductScene(page, baseUrl, scene, label) {
   // a clock tick, so it is awaited only after the scene's runFor below.
   await page.locator("main.appShell").waitFor({ state: "visible" });
   await page.evaluate(() => document.fonts.ready);
-  const dismiss = page.getByRole("button", { name: "Got it" });
-  if ((await dismiss.count()) && (await dismiss.first().isVisible()))
-    await dismiss.first().click();
   await requireVisible(
     page.getByRole("status").filter({ hasText: "DEMO SERVICE" }),
     label,

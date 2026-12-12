@@ -1,42 +1,18 @@
-import { expect, test } from "@playwright/test";
-import { spawn } from "node:child_process";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
-import { createServer, type Socket } from "node:net";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { startFixtureApp, type FixtureApp } from "./fixture-app";
-import { boxesIntersect, placard, sceneMetrics } from "./visual-helpers";
-
-async function availablePort() {
-  const server = createServer();
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", resolve);
-  });
-  const address = server.address();
-  if (!address || typeof address === "string")
-    throw new Error("failed to reserve a browser fixture port");
-  await new Promise<void>((resolve) => server.close(() => resolve()));
-  return address.port;
-}
+import { expect, test, type Page } from "@playwright/test";
+import fixture from "../server/tests/fixtures/snapshot-herdr-0.8.2-p20.json";
+import { startFixtureApp } from "./fixture-app";
+import {
+  boxesIntersect,
+  openExplorer,
+  disableWebGL,
+  placard,
+  sceneMetrics,
+} from "./visual-helpers";
 
 test("coalesces the mixed blocked burst and keeps both stations discoverable", async ({
   page,
 }) => {
-  const directory = await mkdtemp(join(tmpdir(), "herdr-mise-announcement-")),
-    port = await availablePort(),
-    appUrl = `http://127.0.0.1:${port}`,
-    socketPath = join(directory, "herdr.sock"),
-    source = JSON.parse(
-      await readFile(
-        join(
-          process.cwd(),
-          "server/tests/fixtures/snapshot-herdr-0.8.2-p20.json",
-        ),
-        "utf8",
-      ),
-    ),
-    sockets = new Set<Socket>(),
+  const source = fixture,
     agents = [
       ["fixture-codex", "Codex", "working"],
       ["fixture-hermes", "Hermes", "working"],
@@ -50,83 +26,263 @@ test("coalesces the mixed blocked burst and keeps both stations discoverable", a
       state_change_seq: index + 1,
       agent_session: { value: `${id}-session` },
     }));
-  let snapshot = JSON.stringify({
-    result: { snapshot: { ...source, agents } },
+  await using app = await startFixtureApp({ snapshot: { ...source, agents } });
+  await page.goto(app.appUrl);
+  await expect(
+    page.getByRole("button", { name: /^Codex, Working —/ }),
+  ).toBeAttached();
+  await expect(
+    page.getByRole("button", { name: /^Claude, Idle —/ }),
+  ).toBeAttached();
+
+  app.setSnapshot({
+    ...source,
+    agents: [
+      { ...agents[0], agent_status: "blocked", state_change_seq: 4 },
+      { ...agents[1], agent_status: "blocked", state_change_seq: 5 },
+      { ...agents[2], agent_status: "working", state_change_seq: 6 },
+    ],
   });
-  const fixtureServer = createServer((socket) => {
-    sockets.add(socket);
-    socket.on("close", () => sockets.delete(socket));
-    let request = "";
-    socket.on("data", (chunk) => {
-      request += chunk;
-      if (!request.includes("\n")) return;
-      const method = JSON.parse(request).method;
-      if (method === "session.snapshot") socket.end(`${snapshot}\n`);
-      else socket.write('{"result":{"type":"subscription_started"}}\n');
+  const liveRegion = page.getByLabel("Agent state announcements");
+  await expect(liveRegion).toHaveAttribute("aria-live", "polite");
+  await expect(liveRegion).toHaveAttribute("aria-atomic", "true");
+  await expect(liveRegion).toHaveText(
+    "2 agents blocked: Codex and Hermes. Use Agent stations to open details.",
+    { timeout: 10_000 },
+  );
+
+  for (const name of ["Codex", "Hermes"])
+    await expect(
+      page.getByRole("button", {
+        name: new RegExp(`^${name}, Blocked — .*open details$`),
+      }),
+    ).toBeAttached();
+  // Both panes are waiting. Moving on must dismiss the previous card.
+  await page.keyboard.press("b");
+  await page.keyboard.press("Enter");
+  const details = page.getByRole("complementary", { name: /details$/ });
+  await expect(details).toBeVisible();
+  const first = await details.getAttribute("aria-label");
+  await page.keyboard.press("b");
+  await expect(details).toHaveCount(0);
+  await page.keyboard.press("Enter");
+  await expect(details).toBeFocused();
+  await expect(details).not.toHaveAttribute("aria-label", first!);
+});
+
+// macOS WebKit uses Option+Tab to include buttons in native tab order.
+const tabKey = (browserName: string) =>
+  process.platform === "darwin" && browserName === "webkit" ? "Alt+Tab" : "Tab";
+
+// Check browser capability before loading Mise. A broken scene must
+// still fail on a machine that can create a WebGL context.
+async function requireCanvas({
+  page,
+  browserName,
+}: {
+  page: Page;
+  browserName: string;
+}) {
+  if (browserName !== "firefox") return;
+  const supported = await page.evaluate(
+    () =>
+      document
+        .createElement("canvas")
+        .getContext("webgl", { stencil: true })
+        ?.getContextAttributes()?.stencil,
+  );
+  test.skip(!supported, "This Firefox has no WebGL canvas");
+}
+
+test.describe("station navigation", () => {
+  const agents = ["Claude", "Codex", "Hermes", "Aider", "Gemini", "Codex"].map(
+    (display_agent, i) => ({
+      ...fixture.agents[0]!,
+      terminal_id: "station-" + i,
+      pane_id: "pane-" + (27 + i),
+      display_agent,
+      agent_status: display_agent === "Codex" ? "blocked" : "working",
+    }),
+  );
+  test.use({ hasTouch: true, reducedMotion: "reduce" });
+  test.beforeEach(requireCanvas);
+  test("a station tip opens its own pane even over another cook", async ({
+    page,
+  }) => {
+    await using app = await startFixtureApp({
+      snapshot: { ...fixture, agents },
     });
-  });
-  await new Promise<void>((resolve, reject) => {
-    fixtureServer.once("error", reject);
-    fixtureServer.listen(socketPath, resolve);
-  });
-  const app = spawn("target/debug/herdr-mise", [], {
-    env: {
-      ...process.env,
-      HERDR_MISE_PORT: String(port),
-      HERDR_SOCKET_PATH: socketPath,
-    },
-    stdio: "ignore",
-  });
-  try {
-    await expect
-      .poll(async () => {
-        try {
-          return (await fetch(appUrl)).status;
-        } catch {
-          return 0;
+    await page.goto(app.appUrl);
+    const tip = page.getByRole("tooltip");
+    for (const width of [390, 1280]) {
+      await page.setViewportSize({ width, height: width === 390 ? 844 : 720 });
+      for (const pane of ["pane-28", "pane-32"]) {
+        await page.getByRole("button", { name: /^Next blocked:/ }).click();
+        await expect(tip).toContainText(pane);
+        const box = (await tip.boundingBox())!;
+        const x = box.x + box.width / 2,
+          y = box.y + box.height / 2;
+        if (width === 390) await page.touchscreen.tap(x, y);
+        else {
+          await page.mouse.move(x, y, { steps: 18 });
+          await expect(tip).toContainText(pane);
+          await page.mouse.click(x, y);
         }
-      })
-      .toBe(200);
-    await page.goto(appUrl);
-    await expect(
-      page.getByRole("button", { name: /^Codex, Working —/ }),
-    ).toBeAttached();
-    await expect(
-      page.getByRole("button", { name: /^Claude, Idle —/ }),
-    ).toBeAttached();
+        await expect(page.locator(".locatorValue")).toHaveText(pane);
+        await page.keyboard.press("Escape");
+        await expect(tip).toContainText(pane);
+      }
+    }
+    await page.keyboard.press("Escape");
+    await expect(tip).toHaveCount(0);
+  });
 
-    snapshot = JSON.stringify({
-      result: {
-        snapshot: {
-          ...source,
-          agents: [
-            { ...agents[0], agent_status: "blocked", state_change_seq: 4 },
-            { ...agents[1], agent_status: "blocked", state_change_seq: 5 },
-            { ...agents[2], agent_status: "working", state_change_seq: 6 },
-          ],
-        },
-      },
+  test("a hover tip stays with its cook across a shared row edge", async ({
+    page,
+  }) => {
+    await using app = await startFixtureApp({
+      snapshot: { ...fixture, agents },
     });
-    const liveRegion = page.getByLabel("Agent state announcements");
-    await expect(liveRegion).toHaveAttribute("aria-live", "polite");
-    await expect(liveRegion).toHaveAttribute("aria-atomic", "true");
-    await expect(liveRegion).toHaveText(
-      "2 agents blocked: Codex and Hermes. Use Agent stations to open details.",
-      { timeout: 10_000 },
-    );
+    const tip = page.getByRole("tooltip");
+    for (const [width, height] of [
+      [390, 844],
+      [320, 640],
+    ] as const) {
+      await page.setViewportSize({ width, height });
+      await page.goto(app.appUrl + "/?stats");
+      const id = agents[3]!.terminal_id;
+      await expect
+        .poll(async () => (await sceneMetrics(page))?.stationCells[id])
+        .toBeTruthy();
+      const cell = (await sceneMetrics(page))!.stationCells[id]!;
+      const x = cell.x + cell.width / 2;
+      await page.mouse.move(x, cell.y + cell.height / 2);
+      await expect(tip).toContainText("pane-30");
+      await page.mouse.move(x, Math.floor(cell.y));
+      await expect(tip).toContainText("pane-30");
+      await tip.click();
+      await expect(page.locator(".locatorValue")).toHaveText("pane-30");
+    }
+  });
 
-    for (const name of ["Codex", "Hermes"])
-      await expect(
-        page.getByRole("button", {
-          name: new RegExp(`^${name}, Blocked — .*open details$`),
-        }),
-      ).toBeAttached();
-  } finally {
-    app.kill("SIGTERM");
-    for (const socket of sockets) socket.destroy();
-    await new Promise<void>((resolve) => fixtureServer.close(() => resolve()));
-    await rm(directory, { recursive: true, force: true });
-  }
+  test("a stationary pointer follows the cook now at the pass", async ({
+    page,
+  }) => {
+    await using app = await startFixtureApp({
+      snapshot: { ...fixture, agents },
+    });
+    await page.goto(app.appUrl + "/?stats");
+    const tip = page.getByRole("tooltip");
+    const [first, second] = [agents[1]!, agents[5]!];
+    const ticket = async (id: string) =>
+      (await sceneMetrics(page))?.blockedPlacements[id]?.ticket;
+    await expect.poll(() => ticket(first.terminal_id)).toBeTruthy();
+    const slot = (await ticket(first.terminal_id))!;
+    await page.mouse.move(slot.x + slot.width / 2, slot.y + slot.height / 2);
+    await expect(tip).toContainText(first.pane_id);
+    app.setSnapshot({
+      ...fixture,
+      agents: agents.map((agent) =>
+        agent === first
+          ? { ...agent, agent_status: "working", state_change_seq: 43 }
+          : agent,
+      ),
+    });
+    await expect.poll(() => ticket(second.terminal_id)).toEqual(slot);
+    await expect(tip).toContainText(second.pane_id);
+    await page.mouse.down();
+    await page.mouse.up();
+    await expect(page.locator(".locatorValue")).toHaveText(second.pane_id);
+  });
+
+  test("an ended cook releases focus to the remaining stations", async ({
+    page,
+  }) => {
+    await using app = await startFixtureApp({
+      snapshot: { ...fixture, agents },
+    });
+    await page.goto(app.appUrl + "/?stats");
+    const tip = page.getByRole("tooltip");
+    const next = page.getByRole("button", { name: /^Next blocked:/ });
+    await next.click();
+    await expect(tip).toContainText("pane-28");
+    app.setSnapshot({
+      ...fixture,
+      agents: agents.filter((agent) => agent.pane_id !== "pane-28"),
+    });
+    await expect(
+      page.getByRole("button", { name: /^Codex.*pane-28/ }),
+    ).toHaveCount(0);
+    await expect(tip).toHaveCount(0);
+    const cell = (await sceneMetrics(page))!.stationCells[
+      agents[0]!.terminal_id
+    ]!;
+    await page.mouse.move(cell.x + cell.width / 2, cell.y + cell.height / 2);
+    await expect(tip).toContainText("pane-27");
+    await tip.click();
+    await expect(page.locator(".locatorValue")).toHaveText("pane-27");
+  });
+
+  test("Tab leaves the cook for the visible controls in order", async ({
+    page,
+    browserName,
+  }) => {
+    await using app = await startFixtureApp({
+      snapshot: { ...fixture, agents },
+    });
+    await page.goto(app.appUrl);
+    const next = page.getByRole("button", { name: /^Next blocked:/ });
+    await expect(next).toBeEnabled();
+    const tab = tabKey(browserName);
+    const first = page.getByRole("button", { name: /^Claude, Working/ });
+    await page.keyboard.press(tab);
+    await expect(first).toBeFocused();
+    await expect(page.getByRole("tooltip")).toContainText("Claude");
+    await page.keyboard.press("ArrowRight");
+    const cook = page.getByRole("button", { name: /^Codex.*pane-28/ });
+    await expect(cook).toBeFocused();
+    await page.keyboard.press(tab);
+    await expect(next).toBeFocused();
+    await page.keyboard.press("Shift+" + tab);
+    await expect(cook).toBeFocused();
+    await expect(page.getByRole("tooltip")).toContainText("pane-28");
+    for (const control of [
+      next,
+      page.getByRole("combobox", { name: "Workspace" }),
+      page.getByRole("button", { name: "Freezer" }),
+      page.getByLabel("Service recap"),
+      page.getByRole("button", { name: "Open settings" }),
+    ]) {
+      await page.keyboard.press(tab);
+      await expect(control).toBeFocused();
+      await expect(page.getByRole("tooltip")).toHaveCount(0);
+    }
+  });
+});
+
+test("stale stations cannot be opened behind the disconnected screen", async ({
+  page,
+}) => {
+  await using app = await startFixtureApp({ snapshot: fixture });
+  await page.goto(app.appUrl);
+  const settings = page.getByRole("button", { name: "Open settings" });
+  await settings.click();
+  await page.keyboard.press("Escape");
+  await expect(settings).toBeFocused();
+  await app.stopSource();
+  const warning = page.getByRole("alert").filter({ hasText: "DISCONNECTED" });
+  await expect(warning).toBeVisible({ timeout: 15_000 });
+  await expect(warning).toContainText("last update");
+  await expect(settings).not.toBeFocused();
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("Enter");
+  await expect(page.locator(".panel")).toHaveCount(0);
+  await app.startSource();
+  await expect(warning).toHaveCount(0, { timeout: 15_000 });
+  await settings.click();
+  await expect(
+    page.getByRole("complementary", { name: "Settings" }),
+  ).toBeFocused();
 });
 
 test("blocked summary agents and settings remain keyboard-accessible at 320 CSS pixels", async ({
@@ -148,6 +304,7 @@ test("blocked summary agents and settings remain keyboard-accessible at 320 CSS 
   expect(summaryBox.x + summaryBox.width).toBeLessThanOrEqual(320);
   const nextBlocked = page.getByRole("button", { name: /Next blocked:/ });
   await expect(nextBlocked).toBeEnabled();
+  await expect(nextBlocked.getByText("Next", { exact: true })).toBeVisible();
   expect(await nextBlocked.getAttribute("aria-live")).toBeNull();
   await nextBlocked.click();
   await expect(page.locator(".stationA11yMirror button:focus")).toHaveAttribute(
@@ -162,19 +319,9 @@ test("blocked summary agents and settings remain keyboard-accessible at 320 CSS 
   await page.keyboard.press("Enter");
   const panel = page.getByRole("complementary", { name: /details$/ });
   await expect(panel).toBeVisible();
-  const selectedBox = await page.evaluate(() => {
-    const metrics = (
-      window as typeof window & {
-        __miseSceneMetrics?: () => {
-          activeFocusBounds: Record<
-            string,
-            { x: number; y: number; width: number; height: number }
-          >;
-        };
-      }
-    ).__miseSceneMetrics?.();
-    return Object.values(metrics?.activeFocusBounds ?? {})[0];
-  });
+  const selectedBox = Object.values(
+    (await sceneMetrics(page))?.activeFocusBounds ?? {},
+  )[0];
   if (selectedBox) {
     const panelBox = (await panel.boundingBox())!;
     expect(
@@ -206,15 +353,29 @@ test("blocked summary agents and settings remain keyboard-accessible at 320 CSS 
   );
   await page.keyboard.press("Escape");
   await expect(settings).toBeFocused();
+  const focusNext = async (open: () => Promise<void>) => {
+    const name = (await nextBlocked.getAttribute("aria-label"))!.slice(
+      "Next blocked: ".length,
+    );
+    await open();
+    await expect(
+      page.locator(".stationA11yMirror button:focus"),
+    ).toHaveAttribute("aria-label", new RegExp("^" + name + ", Blocked"));
+    await page.keyboard.press("Enter");
+    await expect(
+      page.getByRole("complementary", { name: name + " details" }),
+    ).toBeVisible();
+    await page.keyboard.press("Escape");
+  };
+  await focusNext(() => page.keyboard.press("b"));
+  await page.getByRole("button", { name: "Freezer" }).click();
+  await focusNext(() => nextBlocked.click());
   expect(
     await page.evaluate(
       () => document.documentElement.scrollWidth <= innerWidth,
     ),
   ).toBe(true);
   await page.goto("/?preset=ended&agents=50&stats");
-  const hint = page.locator(".firstHint");
-  await hint.getByRole("button", { name: "Got it" }).click();
-  await expect(hint).toHaveCount(0);
   const freezer = page.getByRole("button", { name: "Freezer" });
   const freezerBox = (await freezer.boundingBox())!;
   expect(freezerBox.width).toBeGreaterThanOrEqual(44);
@@ -252,12 +413,10 @@ test("preview explorer controls remain operable at 320 by 320 CSS pixels", async
       name: "Preview explorer",
     }),
     summary = explorer.getByRole("button", { name: "Minimize introduction" }),
-    introductionToggle = explorer.getByRole("button", {
-      name: /^(?:Minimize|Restore) introduction$/,
-    });
-  await expect(
-    explorer.getByText("AI coding agents, at a glance"),
-  ).toBeVisible();
+    restore = explorer.getByRole("button", { name: "Preview controls" });
+  await expect(restore).toBeInViewport({ ratio: 1 });
+  await restore.press("Enter");
+  await expect(explorer.getByText("Herdr Mise")).toBeVisible();
   await expect(explorer.getByRole("combobox", { name: "Scene" })).toBeVisible();
   await expect(explorer.getByRole("combobox", { name: "Cooks" })).toBeVisible();
   const install = explorer.getByRole("link", { name: "Install for Herdr" }),
@@ -289,6 +448,7 @@ test("preview explorer controls remain operable at 320 by 320 CSS pixels", async
   const url = page.url();
   await Promise.all([page.waitForNavigation(), replay.press("Enter")]);
   expect(page.url()).toBe(url);
+  await openExplorer(page);
   await expect
     .poll(async () => (await sceneMetrics(page))?.motion)
     .toMatchObject({ reduced: true, continuous: false });
@@ -317,7 +477,7 @@ test("preview explorer controls remain operable at 320 by 320 CSS pixels", async
   await expect(explorer.getByRole("combobox", { name: "Scene" })).toHaveCount(
     0,
   );
-  await explorer.getByRole("button", { name: "Restore introduction" }).click();
+  await restore.click();
   const scene = explorer.getByRole("combobox", { name: "Scene" });
   await scene.focus();
   await expect(scene).toBeFocused();
@@ -362,11 +522,7 @@ test("preview explorer controls remain operable at 320 by 320 CSS pixels", async
   await page.setViewportSize({ width: 640, height: 720 });
   expect((await explorer.boundingBox())!.width).toBeGreaterThanOrEqual(320);
   await page.setViewportSize({ width: 320, height: 320 });
-  await explorer.scrollIntoViewIfNeeded();
-  await explorer.evaluate((element) => {
-    document.querySelector(".appShell")!.scrollTop =
-      (element as HTMLElement).offsetTop - 20;
-  });
+  await openExplorer(page);
   const box = (await explorer.boundingBox())!;
   expect(box.x).toBeGreaterThanOrEqual(0);
   expect(box.x + box.width).toBeLessThanOrEqual(320);
@@ -377,9 +533,6 @@ test("preview explorer controls remain operable at 320 by 320 CSS pixels", async
   await expect(explorer.getByRole("combobox", { name: "Scene" })).toHaveCount(
     0,
   );
-  const restore = explorer.getByRole("button", {
-    name: "Restore introduction",
-  });
   await expect(restore).toBeFocused();
   await restore.press("Enter");
   await expect(explorer.getByRole("combobox", { name: "Scene" })).toBeVisible();
@@ -406,8 +559,10 @@ test("preview explorer controls remain operable at 320 by 320 CSS pixels", async
     { width: 640, height: 480 },
     { width: 375, height: 667 },
   ]) {
+    // Resize the open panel. A wider window can also expand it automatically.
+    await openExplorer(page);
     await page.setViewportSize(viewport);
-    await explorer.locator("p").scrollIntoViewIfNeeded();
+    await expect(scene).toBeVisible();
     const introductionBox = (await explorer.locator("p").boundingBox())!,
       surfaceBox = (await explorer.boundingBox())!;
     expect(introductionBox.y).toBeGreaterThanOrEqual(Math.max(0, surfaceBox.y));
@@ -438,14 +593,23 @@ test("preview explorer controls remain operable at 320 by 320 CSS pixels", async
     await expect(install).toHaveAttribute("data-activated", "true");
     const previewUrl = page.url();
     await Promise.all([page.waitForNavigation(), replay.press("Enter")]);
+    await openExplorer(page);
     await Promise.all([page.waitForNavigation(), replay.click()]);
     expect(page.url()).toBe(previewUrl);
     await expect
       .poll(async () => (await sceneMetrics(page))?.motion)
       .toMatchObject({ reduced: true, continuous: false });
-    for (const expanded of [false, true]) {
-      if (expanded) await introductionToggle.click();
-      await explorer.scrollIntoViewIfNeeded();
+    await openExplorer(page);
+    for (const expanded of [true, false]) {
+      if (!expanded) await summary.click();
+      expect(
+        await page
+          .locator(".appShell")
+          .evaluate((shell) => shell.scrollHeight - shell.clientHeight),
+      ).toBe(0);
+      expect(
+        await explorer.evaluate((el) => el.scrollHeight - el.clientHeight),
+      ).toBeLessThanOrEqual(1);
       const explorerBox = (await explorer.boundingBox())!;
       expect(explorerBox.x).toBeGreaterThanOrEqual(0);
       expect(explorerBox.x + explorerBox.width).toBeLessThanOrEqual(
@@ -471,8 +635,10 @@ test("preview explorer controls remain operable at 320 by 320 CSS pixels", async
         ),
       ).toBe(true);
     }
-    await introductionToggle.click();
+    await restore.click();
     await expect(summary).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(restore).toBeFocused();
     if (await pagerNext.count()) {
       await pagerNext.click();
       await expect(page.getByText(/Page 2 of/)).toBeVisible();
@@ -492,30 +658,34 @@ test("preview explorer controls remain operable at 320 by 320 CSS pixels", async
 
 test("renderer failure keeps a visible operable agent list", async ({
   page,
+  browserName,
 }) => {
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
-  await page.addInitScript(() => {
-    const original = HTMLCanvasElement.prototype.getContext;
-    HTMLCanvasElement.prototype.getContext = function (
-      ...args: Parameters<typeof original>
-    ) {
-      if (String(args[0]).includes("webgl")) return null;
-      return Reflect.apply(original, this, args);
-    } as typeof original;
-  });
+  await page.addInitScript(disableWebGL);
   await page.goto("/?preset=blocked&agents=1");
   const fallback = page.getByRole("region", { name: "Agent status list" });
   await expect(fallback).toBeVisible();
+  await expect(page.locator(".sceneCanvas")).toHaveCount(0);
   await expect(fallback.getByRole("alert")).toContainText(
     "graphics could not start",
   );
-  await fallback.getByRole("button").first().click();
+  const next = page.getByRole("button", { name: /Next blocked:/ }),
+    cook = fallback.getByRole("button");
+  await next.click();
+  await expect(cook).toBeFocused();
+  await page.keyboard.press(tabKey(browserName));
+  await expect(next).toBeFocused();
+  await page.keyboard.press("Shift+" + tabKey(browserName));
+  await expect(cook).toBeFocused();
+  await cook.click();
   await expect(
     page.getByRole("complementary", { name: /details$/ }),
   ).toBeVisible();
   await page.getByRole("button", { name: "Close panel" }).click();
-  await expect(fallback.getByRole("button").first()).toBeFocused();
+  await expect(cook).toBeFocused();
+  await page.getByRole("button", { name: "Freezer" }).click();
+  await expect(fallback).toHaveCount(0);
   expect(errors).toEqual([]);
 });
 
@@ -564,54 +734,17 @@ test("workspace scope reveals blocked agents by keyboard at 320 CSS pixels", asy
 });
 
 test.describe("fixture panel replacement", () => {
-  let app: FixtureApp;
-  let fixture: {
-    agents: Array<{
-      terminal_id: string;
-      pane_id: string;
-      display_agent: string;
-    }>;
-  };
-  test.beforeEach(async () => {
-    fixture = JSON.parse(
-      await readFile(
-        join(
-          process.cwd(),
-          "server/tests/fixtures/snapshot-herdr-0.8.2-p20.json",
-        ),
-        "utf8",
-      ),
-    );
-    app = await startFixtureApp({ prefix: "mise-panels-", snapshot: fixture });
-  });
-  test.afterEach(async () => app.close());
-
   test("fixture canvas selection replaces settings with focused agent details", async ({
     page,
     browserName,
   }) => {
+    await requireCanvas({ page, browserName });
+    await using app = await startFixtureApp({ snapshot: fixture });
     await page.goto(`${app.appUrl}/?stats`);
     const station = page.getByRole("button", {
       name: /^example-cook, Working/,
     });
     await expect(station).toBeAttached();
-    if (browserName === "firefox") {
-      const fallback = page.getByRole("region", { name: "Agent status list" });
-      await expect
-        .poll(
-          async () =>
-            Boolean(
-              (await sceneMetrics(page))?.stationCells[
-                fixture.agents[0]!.terminal_id
-              ],
-            ) || (await fallback.isVisible()),
-        )
-        .toBe(true);
-      test.skip(
-        await fallback.isVisible(),
-        "Firefox has no WebGL in this environment; canvas selection requires graphics",
-      );
-    }
     await expect
       .poll(
         async () =>
@@ -647,64 +780,81 @@ test.describe("fixture panel replacement", () => {
     await expect(details).toHaveCount(0);
   });
 
-  test("Freezer and Settings share sizing spacing and keyboard focus treatment", async ({
+  test("Freezer and Settings share sizing, spacing and keyboard focus treatment", async ({
     page,
+    browserName,
   }) => {
+    await using app = await startFixtureApp({ snapshot: fixture });
     await page.goto(app.appUrl);
-    for (const size of [
-      { width: 1440, height: 900 },
-      { width: 1280, height: 720 },
-      { width: 720, height: 720 },
-      { width: 390, height: 844 },
-      { width: 320, height: 640 },
-    ]) {
-      await page.setViewportSize(size);
-      const freezer = page.getByRole("button", { name: "Freezer" });
-      const settings = page.getByRole("button", { name: "Open settings" });
-      const station = page.getByRole("button", {
-        name: /^example-cook, Working/,
+    await expect(
+      page.getByRole("button", { name: /^example-cook, Working/ }),
+    ).toBeAttached();
+    const freezer = page.getByRole("button", { name: "Freezer" }),
+      settings = page.getByRole("button", { name: "Open settings" }),
+      recap = page.getByLabel("Service recap"),
+      tab = tabKey(browserName);
+    const focusStyle = async (button: typeof freezer) => {
+      await expect(button).toBeFocused();
+      return button.evaluate((element) => {
+        const css = getComputedStyle(element);
+        return {
+          outline: css.outlineStyle,
+          outlineColor: css.outlineColor,
+          padding: css.padding,
+          borderWidth: css.borderWidth,
+          borderColor: css.borderColor,
+          font: css.fontFamily,
+          fontSize: css.fontSize,
+        };
       });
-      const a = (await freezer.boundingBox())!,
-        b = (await settings.boundingBox())!;
-      expect(a.width).toBeGreaterThanOrEqual(44);
-      expect(a.height).toBeGreaterThanOrEqual(44);
-      expect(a.height).toBe(b.height);
-      expect(
-        Math.abs(a.y - b.y) < 1 ||
-          a.y + a.height <= b.y ||
-          b.y + b.height <= a.y,
-      ).toBe(true);
-      expect(
-        a.x + a.width <= b.x ||
-          b.x + b.width <= a.x ||
-          a.y + a.height <= b.y ||
-          b.y + b.height <= a.y,
-      ).toBe(true);
-      const styles = async (button: typeof freezer, key: string) => {
-        await station.focus();
-        await page.keyboard.press(key);
-        await expect(button).toBeFocused();
-        return button.evaluate((element) => {
-          const css = getComputedStyle(element);
-          return [
-            css.outlineStyle,
-            css.outlineColor,
-            css.padding,
-            css.borderWidth,
-            css.fontSize,
-          ];
-        });
-      };
-      const freezerStyles = await styles(freezer, "Shift+Tab");
-      expect(freezerStyles[0]).not.toBe("none");
-      expect(await styles(settings, "Tab")).toEqual(freezerStyles);
-      await expect(freezer).toHaveAttribute("aria-pressed", "false");
+    };
+    for (const colorScheme of ["light", "dark"] as const) {
+      await page.emulateMedia({ colorScheme });
+      for (const [width, height] of [
+        [1440, 900],
+        [1280, 900],
+        [1280, 720],
+        [720, 900],
+        [720, 720],
+        [390, 900],
+        [390, 844],
+        [320, 900],
+        [320, 640],
+      ] as const) {
+        await page.setViewportSize({ width, height });
+        const a = (await freezer.boundingBox())!,
+          b = (await settings.boundingBox())!;
+        expect(Math.min(a.width, b.width, a.height)).toBeGreaterThanOrEqual(44);
+        expect(a.height).toBe(b.height);
+        expect(Math.abs(a.y - b.y) < 1 || Math.abs(a.y - b.y) >= a.height).toBe(
+          true,
+        );
+        expect(boxesIntersect(a, b)).toBe(false);
+        await recap.focus();
+        await page.keyboard.press("Shift+" + tab);
+        const style = await focusStyle(freezer);
+        expect(style.outline).not.toBe("none");
+        await page.keyboard.press(tab);
+        await expect(recap).toBeFocused();
+        await page.keyboard.press(tab);
+        expect(await focusStyle(settings)).toEqual(style);
+        await expect(freezer).toHaveAttribute("aria-pressed", "false");
+      }
     }
+    await freezer.click();
+    await expect(freezer).toHaveAttribute("aria-pressed", "true");
+    await freezer.click();
+    await expect(freezer).toHaveAttribute("aria-pressed", "false");
+    await settings.click();
+    await expect(
+      page.getByRole("complementary", { name: "Settings" }),
+    ).toBeFocused();
   });
 
   test("fixture pane locator stays inline with an accessible copy control at supported widths", async ({
     page,
   }) => {
+    await using app = await startFixtureApp({ snapshot: fixture });
     await page.addInitScript(() => {
       Object.defineProperty(navigator, "clipboard", {
         configurable: true,
@@ -734,8 +884,10 @@ test.describe("fixture panel replacement", () => {
       { width: 720, height: 720 },
       { width: 390, height: 844 },
       { width: 320, height: 640 },
+      { width: 320, height: 320 },
     ]) {
       await page.setViewportSize(size);
+      await expect(copy).toBeInViewport({ ratio: 1 });
       const layout = async () =>
         page.locator(".locatorFact").evaluate((row) => {
           const label = row.firstElementChild!,
@@ -774,6 +926,8 @@ test.describe("fixture panel replacement", () => {
           ),
         )
         .toBe(fixture.agents[0]!.pane_id);
+      await expect(copy).toHaveText("Copied");
+      expect((await layout()).button).toEqual(ordinary.button);
     }
     // Long-locator variation: extend the fixture's exact pane ID without changing identity.
     const longLocator = `${fixture.agents[0]!.pane_id}-${"extended".repeat(30)}`;
@@ -828,14 +982,9 @@ test.describe("fixture panel replacement", () => {
   test("fixture fallback leaves the pane locator copy control clickable", async ({
     page,
   }) => {
+    await using app = await startFixtureApp({ snapshot: fixture });
+    await page.addInitScript(disableWebGL);
     await page.addInitScript(() => {
-      const original = HTMLCanvasElement.prototype.getContext;
-      HTMLCanvasElement.prototype.getContext = function (
-        ...args: Parameters<typeof original>
-      ) {
-        if (String(args[0]).includes("webgl")) return null;
-        return Reflect.apply(original, this, args);
-      } as typeof original;
       Object.defineProperty(navigator, "clipboard", {
         configurable: true,
         value: {
@@ -847,12 +996,36 @@ test.describe("fixture panel replacement", () => {
         },
       });
     });
+    const first = fixture.agents[0]!;
+    app.setSnapshot({
+      ...fixture,
+      agents: Array.from({ length: 12 }, (_, index) => ({
+        ...first,
+        terminal_id: first.terminal_id + index,
+        pane_id: index ? "pane-" + index : first.pane_id,
+        agent_status: "blocked",
+        agent_session: { value: first.agent_session.value + index },
+      })),
+    });
+    await page.setViewportSize({ width: 320, height: 320 });
     await page.goto(app.appUrl);
-    const fallback = page.getByRole("region", { name: "Agent status list" });
-    await expect(fallback.getByRole("alert")).toBeVisible();
-    await fallback.getByRole("button").first().click();
-    for (const width of [320, 1440]) {
-      await page.setViewportSize({ width, height: 900 });
+    const fallback = page.getByRole("region", { name: "Agent status list" }),
+      rows = fallback.getByRole("button");
+    await expect(rows).toHaveCount(12);
+    await expect(
+      page.getByRole("button", { name: /example-cook.*Blocked/ }),
+    ).toHaveCount(12);
+    expect(new Set(await rows.allTextContents()).size).toBe(12);
+    await expect(rows.filter({ hasText: /\d+(?:h|m|s)/ })).toHaveCount(12);
+    const target = rows.filter({ hasText: first.pane_id });
+    await expect(target).toBeInViewport();
+    await target.click();
+    for (const [width, height] of [
+      [320, 320],
+      [320, 900],
+      [1440, 900],
+    ] as const) {
+      await page.setViewportSize({ width, height });
       await page.getByRole("button", { name: "Copy locator" }).click();
       await expect
         .poll(() =>

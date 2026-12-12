@@ -1,5 +1,34 @@
-import { BOARD_LIMIT, type AgentMachine, type BoardEntry } from "./store";
-import { stationCollisionIds, workspaceDisplayName } from "../scene/geometry";
+import {
+  BOARD_LIMIT,
+  type ObservedAgent,
+  type BoardEntry,
+  type SelectionId,
+} from "./store";
+import {
+  compactIdentity,
+  stationCollisionIds,
+  workspaceDisplayName,
+} from "../scene/geometry";
+
+// Both menus can contain duplicate basenames, including the menu's own "All".
+export function workspaceLabels(
+  catalog: readonly { id: string | null; label: string }[],
+) {
+  const counts = new Map([
+    ["All", 1],
+    ["Unavailable identity", 1],
+  ]);
+  const names = catalog.map(({ label }) => {
+    const name = workspaceDisplayName(label);
+    counts.set(name, (counts.get(name) ?? 0) + 1);
+    return name;
+  });
+  return names.map((name, index) => {
+    const id = catalog[index]!.id;
+    if (id === null) return "Unavailable identity";
+    return counts.get(name) === 1 ? name : `${name} (${id})`;
+  });
+}
 
 export const humanStateWords = {
   idle: "Idle — prepping",
@@ -24,41 +53,42 @@ export function freezerAnnouncement(visible: number, inspectable: number) {
     inspectable >= BOARD_LIMIT ? `, latest ${BOARD_LIMIT} retained` : "";
   return `Freezer, ${spirits}, ${sessions}${overflow}${retention}`;
 }
-function formatEndedClock(endedAt: number) {
-  return new Date(endedAt).toLocaleTimeString([], {
-    hour: "2-digit",
-    minute: "2-digit",
+export function freezerNames(
+  board: readonly Pick<BoardEntry, "name" | "endedAt">[],
+) {
+  const groups = new Map<string, number[]>();
+  const names = board.map(({ name }, index) => {
+    const peers = groups.get(name);
+    if (peers) peers.push(index);
+    else groups.set(name, [index]);
+    return name;
   });
-}
-export function freezerInspectorName(
-  entry: Pick<BoardEntry, "id" | "name" | "endedAt">,
-  board: readonly Pick<BoardEntry, "id" | "name" | "endedAt">[],
-) {
-  const sameName = board.filter((item) => item.name === entry.name);
-  if (sameName.length === 1) return entry.name;
-  const clock = formatEndedClock(entry.endedAt);
-  if (
-    sameName.filter((item) => formatEndedClock(item.endedAt) === clock)
-      .length === 1
-  )
-    return `${entry.name} · ${clock}`;
-  const ordinal = sameName.findIndex((item) => item.id === entry.id) + 1;
-  return `${entry.name} · ${ordinal} of ${sameName.length}`;
-}
-export function freezerInspectorLabel(
-  entry: Pick<BoardEntry, "id" | "name" | "endedAt">,
-  board: readonly Pick<BoardEntry, "id" | "name" | "endedAt">[],
-) {
-  return `${freezerInspectorName(entry, board)}, retained ${board.findIndex((item) => item.id === entry.id) + 1} of ${board.length}, ${humanStateWords.ended}, open details`;
+  for (const [name, peers] of groups) {
+    if (peers.length < 2) continue;
+    const clock = new Intl.DateTimeFormat([], {
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+    const times = peers.map((index) => clock.format(board[index]!.endedAt));
+    peers.forEach((index, i) => {
+      const time = times[i]!;
+      const suffix =
+        times.indexOf(time) === times.lastIndexOf(time)
+          ? time
+          : `${i + 1} of ${peers.length}`;
+      names[index] = `${name} · ${suffix}`;
+    });
+  }
+  return names;
 }
 export type SemanticAgent = Pick<
-  AgentMachine,
+  ObservedAgent,
   | "id"
   | "paneId"
   | "agentKind"
   | "name"
   | "workspace"
-  | "targetState"
+  | "state"
   | "stateKnown"
   | "stateEnteredAt"
 > & {
@@ -70,8 +100,8 @@ export type SemanticAgent = Pick<
 };
 export function semanticStateWords(agent: SemanticAgent) {
   if (agent.stateKnown === false) return "Unknown — at prep";
-  if (agent.targetState !== "blocked" || !agent.blockedPlacement)
-    return humanStateWords[agent.targetState];
+  if (agent.state !== "blocked" || !agent.blockedPlacement)
+    return humanStateWords[agent.state];
   return agent.blockedPlacement.kind === "pass"
     ? "Blocked — at the pass"
     : "Blocked — waiting at station";
@@ -100,110 +130,37 @@ export function semanticStationNames(agents: readonly SemanticAgent[]) {
     const name = agent.name.toUpperCase();
     nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
   }
-  const names = agents.map(
-      (agent) =>
-        [
-          agent.id,
-          boundedIdentity(
-            semanticStationName(
-              agent,
-              workspaceDisplayName(agent.workspace),
-              (nameCounts.get(agent.name.toUpperCase()) ?? 0) > 1,
-              collisions.has(agent.id),
-            ),
-          ),
-        ] as const,
-    ),
-    boundedCounts = new Map<string, number>();
-  for (const [, name] of names)
-    boundedCounts.set(name, (boundedCounts.get(name) ?? 0) + 1);
-  return new Map(
-    names.map(([id, name]) => {
-      if ((boundedCounts.get(name) ?? 0) === 1) return [id, name];
-      const peers = names
-          .filter(([, candidate]) => candidate === name)
-          .map(([candidateId]) => candidateId)
-          .sort(),
-        suffix = ` · agent ${peers.indexOf(id) + 1}`;
-      return [id, `${boundedIdentity(name, 40 - suffix.length)}${suffix}`];
-    }),
-  );
-}
-function boundedIdentity(value: string, maxLength = 40) {
-  const characters = Array.from(value);
-  if (characters.length <= maxLength) return value;
-  const head = Math.floor((maxLength - 1) / 2);
-  return `${characters.slice(0, head).join("")}…${characters.slice(-(maxLength - head - 1)).join("")}`;
-}
-export function semanticAgentsEqual(
-  a: readonly SemanticAgent[],
-  b: readonly SemanticAgent[],
-) {
-  return (
-    a.length === b.length &&
-    a.every(
-      (agent, index) =>
-        agent.id === b[index]?.id &&
-        agent.paneId === b[index]?.paneId &&
-        agent.agentKind === b[index]?.agentKind &&
-        agent.name === b[index]?.name &&
-        agent.workspace === b[index]?.workspace &&
-        agent.stateKnown === b[index]?.stateKnown &&
-        agent.targetState === b[index]?.targetState &&
-        agent.stateEnteredAt === b[index]?.stateEnteredAt,
-    )
-  );
-}
-export function semanticAgents(
-  snapshot: ReadonlyMap<string, AgentMachine>,
-): SemanticAgent[] {
-  return [...snapshot.values()].map(
-    ({
-      id,
-      paneId,
-      agentKind,
-      name,
-      workspace,
-      targetState,
-      stateKnown,
-      stateEnteredAt,
-    }) => ({
-      id,
-      paneId,
-      agentKind,
-      name,
-      workspace,
-      targetState,
-      stateKnown,
-      stateEnteredAt,
-    }),
-  );
-}
-
-export function orderedBlockedAgents<T extends SemanticAgent>(
-  agents: readonly T[],
-): T[] {
-  return agents
-    .filter(
-      (agent) => agent.targetState === "blocked" && agent.stateKnown !== false,
-    )
-    .sort((a, b) => {
-      const aTime = Date.parse(a.stateEnteredAt),
-        bTime = Date.parse(b.stateEnteredAt),
-        aValid = Number.isFinite(aTime),
-        bValid = Number.isFinite(bTime);
-      if (aValid !== bValid) return aValid ? -1 : 1;
-      return aValid && aTime !== bTime
-        ? aTime - bTime
-        : a.id.localeCompare(b.id);
-    });
+  const groups = new Map<string, string[]>();
+  for (const agent of agents) {
+    const name = compactIdentity(
+      semanticStationName(
+        agent,
+        workspaceDisplayName(agent.workspace),
+        (nameCounts.get(agent.name.toUpperCase()) ?? 0) > 1,
+        collisions.has(agent.id),
+      ),
+      40,
+    );
+    const peers = groups.get(name);
+    if (peers) peers.push(agent.id);
+    else groups.set(name, [agent.id]);
+  }
+  const names = new Map<string, string>();
+  for (const [name, ids] of groups) {
+    if (ids.length === 1) names.set(ids[0]!, name);
+    else
+      ids.sort().forEach((id, index) => {
+        const suffix = ` · agent ${index + 1}`;
+        names.set(id, compactIdentity(name, 40 - suffix.length) + suffix);
+      });
+  }
+  return names;
 }
 
 export function nextBlockedAgent<T extends SemanticAgent>(
-  agents: readonly T[],
-  focusedId: string | null,
+  blocked: readonly T[],
+  focusedId: SelectionId | null,
 ) {
-  const blocked = orderedBlockedAgents(agents),
-    index = blocked.findIndex((agent) => agent.id === focusedId);
+  const index = blocked.findIndex((agent) => agent.id === focusedId);
   return blocked[index < 0 ? 0 : (index + 1) % blocked.length];
 }

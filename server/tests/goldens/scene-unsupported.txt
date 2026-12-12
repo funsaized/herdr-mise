@@ -1,519 +1,124 @@
 AREA 80x24
 TEXT 00 "┌──────────────────────────────────────────────────────────────────────────────┐"
-CELL 00 000..001 symbol="┌" fg=Indexed(242) bg=Indexed(235) mod=NONE diff=None
-CELL 00 001..079 symbol="─" fg=Indexed(242) bg=Indexed(235) mod=NONE diff=None
-CELL 00 079..080 symbol="┐" fg=Indexed(242) bg=Indexed(235) mod=NONE diff=None
 TEXT 01 "│▀MISE — DEMO SERVICE▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀│"
-CELL 01 000..001 symbol="│" fg=Indexed(242) bg=Indexed(235) mod=NONE diff=None
-CELL 01 001..002 symbol="▀" fg=Indexed(235) bg=Indexed(235) mod=NONE diff=None
-CELL 01 002..003 symbol="M" fg=Indexed(230) bg=Indexed(235) mod=BOLD diff=None
-CELL 01 003..004 symbol="I" fg=Indexed(230) bg=Indexed(235) mod=BOLD diff=None
-CELL 01 004..005 symbol="S" fg=Indexed(230) bg=Indexed(235) mod=BOLD diff=None
-CELL 01 005..006 symbol="E" fg=Indexed(230) bg=Indexed(235) mod=BOLD diff=None
-CELL 01 006..007 symbol=" " fg=Indexed(230) bg=Indexed(235) mod=BOLD diff=None
-CELL 01 007..008 symbol="—" fg=Indexed(230) bg=Indexed(235) mod=BOLD diff=None
-CELL 01 008..009 symbol=" " fg=Indexed(230) bg=Indexed(235) mod=BOLD diff=None
-CELL 01 009..010 symbol="D" fg=Indexed(230) bg=Indexed(235) mod=BOLD diff=None
-CELL 01 010..011 symbol="E" fg=Indexed(230) bg=Indexed(235) mod=BOLD diff=None
-CELL 01 011..012 symbol="M" fg=Indexed(230) bg=Indexed(235) mod=BOLD diff=None
-CELL 01 012..013 symbol="O" fg=Indexed(230) bg=Indexed(235) mod=BOLD diff=None
-CELL 01 013..014 symbol=" " fg=Indexed(230) bg=Indexed(235) mod=BOLD diff=None
-CELL 01 014..015 symbol="S" fg=Indexed(230) bg=Indexed(235) mod=BOLD diff=None
-CELL 01 015..016 symbol="E" fg=Indexed(230) bg=Indexed(235) mod=BOLD diff=None
-CELL 01 016..017 symbol="R" fg=Indexed(230) bg=Indexed(235) mod=BOLD diff=None
-CELL 01 017..018 symbol="V" fg=Indexed(230) bg=Indexed(235) mod=BOLD diff=None
-CELL 01 018..019 symbol="I" fg=Indexed(230) bg=Indexed(235) mod=BOLD diff=None
-CELL 01 019..020 symbol="C" fg=Indexed(230) bg=Indexed(235) mod=BOLD diff=None
-CELL 01 020..021 symbol="E" fg=Indexed(230) bg=Indexed(235) mod=BOLD diff=None
-CELL 01 021..079 symbol="▀" fg=Indexed(235) bg=Indexed(235) mod=NONE diff=None
-CELL 01 079..080 symbol="│" fg=Indexed(242) bg=Indexed(235) mod=NONE diff=None
 TEXT 02 "│▀Mock feed — Nothing here is real. Herdr protocol is unsupported · run▀▀▀▀▀▀▀▀│"
-CELL 02 000..001 symbol="│" fg=Indexed(242) bg=Indexed(235) mod=NONE diff=None
-CELL 02 001..002 symbol="▀" fg=Indexed(235) bg=Indexed(235) mod=NONE diff=None
-CELL 02 002..003 symbol="M" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 003..004 symbol="o" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 004..005 symbol="c" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 005..006 symbol="k" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 006..007 symbol=" " fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 007..008 symbol="f" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 008..010 symbol="e" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 010..011 symbol="d" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 011..012 symbol=" " fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 012..013 symbol="—" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 013..014 symbol=" " fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 014..015 symbol="N" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 015..016 symbol="o" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 016..017 symbol="t" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 017..018 symbol="h" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 018..019 symbol="i" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 019..020 symbol="n" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 020..021 symbol="g" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 021..022 symbol=" " fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 022..023 symbol="h" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 023..024 symbol="e" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 024..025 symbol="r" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 025..026 symbol="e" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 026..027 symbol=" " fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 027..028 symbol="i" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 028..029 symbol="s" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 029..030 symbol=" " fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 030..031 symbol="r" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 031..032 symbol="e" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 032..033 symbol="a" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 033..034 symbol="l" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 034..035 symbol="." fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 035..036 symbol=" " fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 036..037 symbol="H" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 037..038 symbol="e" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 038..039 symbol="r" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 039..040 symbol="d" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 040..041 symbol="r" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 041..042 symbol=" " fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 042..043 symbol="p" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 043..044 symbol="r" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 044..045 symbol="o" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 045..046 symbol="t" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 046..047 symbol="o" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 047..048 symbol="c" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 048..049 symbol="o" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 049..050 symbol="l" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 050..051 symbol=" " fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 051..052 symbol="i" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 052..053 symbol="s" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 053..054 symbol=" " fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 054..055 symbol="u" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 055..056 symbol="n" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 056..057 symbol="s" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 057..058 symbol="u" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 058..060 symbol="p" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 060..061 symbol="o" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 061..062 symbol="r" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 062..063 symbol="t" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 063..064 symbol="e" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 064..065 symbol="d" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 065..066 symbol=" " fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 066..067 symbol="·" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 067..068 symbol=" " fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 068..069 symbol="r" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 069..070 symbol="u" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 070..071 symbol="n" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 02 071..079 symbol="▀" fg=Indexed(235) bg=Indexed(235) mod=NONE diff=None
-CELL 02 079..080 symbol="│" fg=Indexed(242) bg=Indexed(235) mod=NONE diff=None
 TEXT 03 "│▀herdr-mise --diagnostic · ? help · Workspace: Al▀▀┌ 86 BOARD ──────────────┐▀│"
-CELL 03 000..001 symbol="│" fg=Indexed(242) bg=Indexed(235) mod=NONE diff=None
-CELL 03 001..002 symbol="▀" fg=Indexed(235) bg=Indexed(235) mod=NONE diff=None
-CELL 03 002..003 symbol="h" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 03 003..004 symbol="e" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 03 004..005 symbol="r" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 03 005..006 symbol="d" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 03 006..007 symbol="r" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 03 007..008 symbol="-" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 03 008..009 symbol="m" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 03 009..010 symbol="i" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 03 010..011 symbol="s" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 03 011..012 symbol="e" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 03 012..013 symbol=" " fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 03 013..015 symbol="-" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 03 015..016 symbol="d" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 03 016..017 symbol="i" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 03 017..018 symbol="a" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 03 018..019 symbol="g" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 03 019..020 symbol="n" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 03 020..021 symbol="o" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 03 021..022 symbol="s" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 03 022..023 symbol="t" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 03 023..024 symbol="i" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 03 024..025 symbol="c" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 03 025..026 symbol=" " fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 03 026..027 symbol="·" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 03 027..028 symbol=" " fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 03 028..029 symbol="?" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 03 029..030 symbol=" " fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 03 030..031 symbol="h" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 03 031..032 symbol="e" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 03 032..033 symbol="l" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 03 033..034 symbol="p" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 03 034..035 symbol=" " fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 03 035..036 symbol="·" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 03 036..037 symbol=" " fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 03 037..038 symbol="W" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 03 038..039 symbol="o" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 03 039..040 symbol="r" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 03 040..041 symbol="k" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 03 041..042 symbol="s" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 03 042..043 symbol="p" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 03 043..044 symbol="a" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 03 044..045 symbol="c" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 03 045..046 symbol="e" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 03 046..047 symbol=":" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 03 047..048 symbol=" " fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 03 048..049 symbol="A" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 03 049..050 symbol="l" fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
-CELL 03 050..052 symbol="▀" fg=Indexed(235) bg=Indexed(235) mod=NONE diff=None
-CELL 03 052..053 symbol="┌" fg=Indexed(242) bg=Indexed(22) mod=NONE diff=None
-CELL 03 053..054 symbol=" " fg=Indexed(136) bg=Indexed(22) mod=BOLD diff=None
-CELL 03 054..055 symbol="8" fg=Indexed(136) bg=Indexed(22) mod=BOLD diff=None
-CELL 03 055..056 symbol="6" fg=Indexed(136) bg=Indexed(22) mod=BOLD diff=None
-CELL 03 056..057 symbol=" " fg=Indexed(136) bg=Indexed(22) mod=BOLD diff=None
-CELL 03 057..058 symbol="B" fg=Indexed(136) bg=Indexed(22) mod=BOLD diff=None
-CELL 03 058..059 symbol="O" fg=Indexed(136) bg=Indexed(22) mod=BOLD diff=None
-CELL 03 059..060 symbol="A" fg=Indexed(136) bg=Indexed(22) mod=BOLD diff=None
-CELL 03 060..061 symbol="R" fg=Indexed(136) bg=Indexed(22) mod=BOLD diff=None
-CELL 03 061..062 symbol="D" fg=Indexed(136) bg=Indexed(22) mod=BOLD diff=None
-CELL 03 062..063 symbol=" " fg=Indexed(136) bg=Indexed(22) mod=BOLD diff=None
-CELL 03 063..077 symbol="─" fg=Indexed(242) bg=Indexed(22) mod=NONE diff=None
-CELL 03 077..078 symbol="┐" fg=Indexed(242) bg=Indexed(22) mod=NONE diff=None
-CELL 03 078..079 symbol="▀" fg=Indexed(235) bg=Indexed(235) mod=NONE diff=None
-CELL 03 079..080 symbol="│" fg=Indexed(242) bg=Indexed(235) mod=NONE diff=None
-TEXT 04 "│▀▀▀— all stations clear —▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀│▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀│▀│"
-CELL 04 000..001 symbol="│" fg=Indexed(242) bg=Indexed(235) mod=NONE diff=None
-CELL 04 001..002 symbol="▀" fg=Indexed(235) bg=Indexed(235) mod=NONE diff=None
-CELL 04 002..004 symbol="▀" fg=Indexed(245) bg=Indexed(240) mod=NONE diff=None
-CELL 04 004..005 symbol="—" fg=Indexed(230) bg=Indexed(240) mod=NONE diff=None
-CELL 04 005..006 symbol=" " fg=Indexed(230) bg=Indexed(240) mod=NONE diff=None
-CELL 04 006..007 symbol="a" fg=Indexed(230) bg=Indexed(240) mod=NONE diff=None
-CELL 04 007..009 symbol="l" fg=Indexed(230) bg=Indexed(240) mod=NONE diff=None
-CELL 04 009..010 symbol=" " fg=Indexed(230) bg=Indexed(240) mod=NONE diff=None
-CELL 04 010..011 symbol="s" fg=Indexed(230) bg=Indexed(240) mod=NONE diff=None
-CELL 04 011..012 symbol="t" fg=Indexed(230) bg=Indexed(240) mod=NONE diff=None
-CELL 04 012..013 symbol="a" fg=Indexed(230) bg=Indexed(240) mod=NONE diff=None
-CELL 04 013..014 symbol="t" fg=Indexed(230) bg=Indexed(240) mod=NONE diff=None
-CELL 04 014..015 symbol="i" fg=Indexed(230) bg=Indexed(240) mod=NONE diff=None
-CELL 04 015..016 symbol="o" fg=Indexed(230) bg=Indexed(240) mod=NONE diff=None
-CELL 04 016..017 symbol="n" fg=Indexed(230) bg=Indexed(240) mod=NONE diff=None
-CELL 04 017..018 symbol="s" fg=Indexed(230) bg=Indexed(240) mod=NONE diff=None
-CELL 04 018..019 symbol=" " fg=Indexed(230) bg=Indexed(240) mod=NONE diff=None
-CELL 04 019..020 symbol="c" fg=Indexed(230) bg=Indexed(240) mod=NONE diff=None
-CELL 04 020..021 symbol="l" fg=Indexed(230) bg=Indexed(240) mod=NONE diff=None
-CELL 04 021..022 symbol="e" fg=Indexed(230) bg=Indexed(240) mod=NONE diff=None
-CELL 04 022..023 symbol="a" fg=Indexed(230) bg=Indexed(240) mod=NONE diff=None
-CELL 04 023..024 symbol="r" fg=Indexed(230) bg=Indexed(240) mod=NONE diff=None
-CELL 04 024..025 symbol=" " fg=Indexed(230) bg=Indexed(240) mod=NONE diff=None
-CELL 04 025..026 symbol="—" fg=Indexed(230) bg=Indexed(240) mod=NONE diff=None
-CELL 04 026..050 symbol="▀" fg=Indexed(245) bg=Indexed(240) mod=NONE diff=None
-CELL 04 050..051 symbol="▀" fg=Indexed(235) bg=Indexed(232) mod=NONE diff=None
-CELL 04 051..052 symbol="▀" fg=Indexed(235) bg=Indexed(235) mod=NONE diff=None
-CELL 04 052..053 symbol="│" fg=Indexed(242) bg=Indexed(22) mod=NONE diff=None
-CELL 04 053..077 symbol="▀" fg=Indexed(22) bg=Indexed(22) mod=NONE diff=None
-CELL 04 077..078 symbol="│" fg=Indexed(242) bg=Indexed(22) mod=NONE diff=None
-CELL 04 078..079 symbol="▀" fg=Indexed(235) bg=Indexed(235) mod=NONE diff=None
-CELL 04 079..080 symbol="│" fg=Indexed(242) bg=Indexed(235) mod=NONE diff=None
-TEXT 05 "│▀OBSERVED W 0 · B 0 · P 0 · U 0 · SHOWN 0/0 ·▀▀▀▀▀▀│▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀│▀│"
-CELL 05 000..001 symbol="│" fg=Indexed(242) bg=Indexed(235) mod=NONE diff=None
-CELL 05 001..002 symbol="▀" fg=Indexed(235) bg=Indexed(235) mod=NONE diff=None
-CELL 05 002..003 symbol="O" fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 05 003..004 symbol="B" fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 05 004..005 symbol="S" fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 05 005..006 symbol="E" fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 05 006..007 symbol="R" fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 05 007..008 symbol="V" fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 05 008..009 symbol="E" fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 05 009..010 symbol="D" fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 05 010..011 symbol=" " fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 05 011..012 symbol="W" fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 05 012..013 symbol=" " fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 05 013..014 symbol="0" fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 05 014..015 symbol=" " fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 05 015..016 symbol="·" fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 05 016..017 symbol=" " fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 05 017..018 symbol="B" fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 05 018..019 symbol=" " fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 05 019..020 symbol="0" fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 05 020..021 symbol=" " fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 05 021..022 symbol="·" fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 05 022..023 symbol=" " fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 05 023..024 symbol="P" fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 05 024..025 symbol=" " fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 05 025..026 symbol="0" fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 05 026..027 symbol=" " fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 05 027..028 symbol="·" fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 05 028..029 symbol=" " fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 05 029..030 symbol="U" fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 05 030..031 symbol=" " fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 05 031..032 symbol="0" fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 05 032..033 symbol=" " fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 05 033..034 symbol="·" fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 05 034..035 symbol=" " fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 05 035..036 symbol="S" fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 05 036..037 symbol="H" fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 05 037..038 symbol="O" fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 05 038..039 symbol="W" fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 05 039..040 symbol="N" fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 05 040..041 symbol=" " fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 05 041..042 symbol="0" fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 05 042..043 symbol="/" fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 05 043..044 symbol="0" fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 05 044..045 symbol=" " fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 05 045..046 symbol="·" fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 05 046..051 symbol="▀" fg=Indexed(232) bg=Indexed(235) mod=NONE diff=None
-CELL 05 051..052 symbol="▀" fg=Indexed(235) bg=Indexed(235) mod=NONE diff=None
-CELL 05 052..053 symbol="│" fg=Indexed(242) bg=Indexed(22) mod=NONE diff=None
-CELL 05 053..077 symbol="▀" fg=Indexed(22) bg=Indexed(22) mod=NONE diff=None
-CELL 05 077..078 symbol="│" fg=Indexed(242) bg=Indexed(22) mod=NONE diff=None
-CELL 05 078..079 symbol="▀" fg=Indexed(235) bg=Indexed(235) mod=NONE diff=None
-CELL 05 079..080 symbol="│" fg=Indexed(242) bg=Indexed(235) mod=NONE diff=None
-TEXT 06 "│▀HIDDEN 0 · OLDEST BLOCKED None▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀│▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀│▀│"
-CELL 06 000..001 symbol="│" fg=Indexed(242) bg=Indexed(235) mod=NONE diff=None
-CELL 06 001..002 symbol="▀" fg=Indexed(235) bg=Indexed(235) mod=NONE diff=None
-CELL 06 002..003 symbol="H" fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 06 003..004 symbol="I" fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 06 004..006 symbol="D" fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 06 006..007 symbol="E" fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 06 007..008 symbol="N" fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 06 008..009 symbol=" " fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 06 009..010 symbol="0" fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 06 010..011 symbol=" " fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 06 011..012 symbol="·" fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 06 012..013 symbol=" " fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 06 013..014 symbol="O" fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 06 014..015 symbol="L" fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 06 015..016 symbol="D" fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 06 016..017 symbol="E" fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 06 017..018 symbol="S" fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 06 018..019 symbol="T" fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 06 019..020 symbol=" " fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 06 020..021 symbol="B" fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 06 021..022 symbol="L" fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 06 022..023 symbol="O" fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 06 023..024 symbol="C" fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 06 024..025 symbol="K" fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 06 025..026 symbol="E" fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 06 026..027 symbol="D" fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 06 027..028 symbol=" " fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 06 028..029 symbol="N" fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 06 029..030 symbol="o" fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 06 030..031 symbol="n" fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 06 031..032 symbol="e" fg=Indexed(230) bg=Indexed(235) mod=NONE diff=None
-CELL 06 032..052 symbol="▀" fg=Indexed(235) bg=Indexed(235) mod=NONE diff=None
-CELL 06 052..053 symbol="│" fg=Indexed(242) bg=Indexed(22) mod=NONE diff=None
-CELL 06 053..077 symbol="▀" fg=Indexed(22) bg=Indexed(22) mod=NONE diff=None
-CELL 06 077..078 symbol="│" fg=Indexed(242) bg=Indexed(22) mod=NONE diff=None
-CELL 06 078..079 symbol="▀" fg=Indexed(235) bg=Indexed(235) mod=NONE diff=None
-CELL 06 079..080 symbol="│" fg=Indexed(242) bg=Indexed(235) mod=NONE diff=None
+TEXT 04 "│▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀│▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀│▀│"
+TEXT 05 "│▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀│▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀│▀│"
+TEXT 06 "│▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀│▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀│▀│"
 TEXT 07 "│▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀│▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀│▀│"
-CELL 07 000..001 symbol="│" fg=Indexed(242) bg=Indexed(235) mod=NONE diff=None
-CELL 07 001..052 symbol="▀" fg=Indexed(235) bg=Indexed(235) mod=NONE diff=None
-CELL 07 052..053 symbol="│" fg=Indexed(242) bg=Indexed(22) mod=NONE diff=None
-CELL 07 053..077 symbol="▀" fg=Indexed(22) bg=Indexed(22) mod=NONE diff=None
-CELL 07 077..078 symbol="│" fg=Indexed(242) bg=Indexed(22) mod=NONE diff=None
-CELL 07 078..079 symbol="▀" fg=Indexed(235) bg=Indexed(235) mod=NONE diff=None
-CELL 07 079..080 symbol="│" fg=Indexed(242) bg=Indexed(235) mod=NONE diff=None
 TEXT 08 "│▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀│▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀│▀│"
-CELL 08 000..001 symbol="│" fg=Indexed(242) bg=Indexed(235) mod=NONE diff=None
-CELL 08 001..052 symbol="▀" fg=Indexed(235) bg=Indexed(235) mod=NONE diff=None
-CELL 08 052..053 symbol="│" fg=Indexed(242) bg=Indexed(22) mod=NONE diff=None
-CELL 08 053..077 symbol="▀" fg=Indexed(22) bg=Indexed(22) mod=NONE diff=None
-CELL 08 077..078 symbol="│" fg=Indexed(242) bg=Indexed(22) mod=NONE diff=None
-CELL 08 078..079 symbol="▀" fg=Indexed(235) bg=Indexed(235) mod=NONE diff=None
-CELL 08 079..080 symbol="│" fg=Indexed(242) bg=Indexed(235) mod=NONE diff=None
 TEXT 09 "│▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀└────────────────────────┘▀│"
-CELL 09 000..001 symbol="│" fg=Indexed(242) bg=Indexed(235) mod=NONE diff=None
-CELL 09 001..052 symbol="▀" fg=Indexed(235) bg=Indexed(235) mod=NONE diff=None
-CELL 09 052..053 symbol="└" fg=Indexed(242) bg=Indexed(22) mod=NONE diff=None
-CELL 09 053..077 symbol="─" fg=Indexed(242) bg=Indexed(22) mod=NONE diff=None
-CELL 09 077..078 symbol="┘" fg=Indexed(242) bg=Indexed(22) mod=NONE diff=None
-CELL 09 078..079 symbol="▀" fg=Indexed(235) bg=Indexed(235) mod=NONE diff=None
-CELL 09 079..080 symbol="│" fg=Indexed(242) bg=Indexed(235) mod=NONE diff=None
 TEXT 10 "│▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀│"
-CELL 10 000..001 symbol="│" fg=Indexed(242) bg=Indexed(236) mod=NONE diff=None
-CELL 10 001..079 symbol="▀" fg=Indexed(239) bg=Indexed(236) mod=NONE diff=None
-CELL 10 079..080 symbol="│" fg=Indexed(242) bg=Indexed(236) mod=NONE diff=None
 TEXT 11 "│▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀│"
-CELL 11 000..001 symbol="│" fg=Indexed(242) bg=Indexed(236) mod=NONE diff=None
-CELL 11 001..079 symbol="▀" fg=Indexed(236) bg=Indexed(236) mod=NONE diff=None
-CELL 11 079..080 symbol="│" fg=Indexed(242) bg=Indexed(236) mod=NONE diff=None
 TEXT 12 "│▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀│"
-CELL 12 000..001 symbol="│" fg=Indexed(242) bg=Indexed(236) mod=NONE diff=None
-CELL 12 001..079 symbol="▀" fg=Indexed(236) bg=Indexed(236) mod=NONE diff=None
-CELL 12 079..080 symbol="│" fg=Indexed(242) bg=Indexed(236) mod=NONE diff=None
 TEXT 13 "│▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀│"
-CELL 13 000..001 symbol="│" fg=Indexed(242) bg=Indexed(236) mod=NONE diff=None
-CELL 13 001..079 symbol="▀" fg=Indexed(236) bg=Indexed(236) mod=NONE diff=None
-CELL 13 079..080 symbol="│" fg=Indexed(242) bg=Indexed(236) mod=NONE diff=None
 TEXT 14 "│▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀│"
-CELL 14 000..001 symbol="│" fg=Indexed(242) bg=Indexed(236) mod=NONE diff=None
-CELL 14 001..079 symbol="▀" fg=Indexed(236) bg=Indexed(236) mod=NONE diff=None
-CELL 14 079..080 symbol="│" fg=Indexed(242) bg=Indexed(236) mod=NONE diff=None
 TEXT 15 "│▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀│"
-CELL 15 000..001 symbol="│" fg=Indexed(242) bg=Indexed(236) mod=NONE diff=None
-CELL 15 001..079 symbol="▀" fg=Indexed(236) bg=Indexed(236) mod=NONE diff=None
-CELL 15 079..080 symbol="│" fg=Indexed(242) bg=Indexed(236) mod=NONE diff=None
 TEXT 16 "│▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀│"
-CELL 16 000..001 symbol="│" fg=Indexed(242) bg=Indexed(236) mod=NONE diff=None
-CELL 16 001..079 symbol="▀" fg=Indexed(236) bg=Indexed(236) mod=NONE diff=None
-CELL 16 079..080 symbol="│" fg=Indexed(242) bg=Indexed(236) mod=NONE diff=None
 TEXT 17 "│▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀│"
-CELL 17 000..001 symbol="│" fg=Indexed(242) bg=Indexed(236) mod=NONE diff=None
-CELL 17 001..079 symbol="▀" fg=Indexed(236) bg=Indexed(236) mod=NONE diff=None
-CELL 17 079..080 symbol="│" fg=Indexed(242) bg=Indexed(236) mod=NONE diff=None
 TEXT 18 "│▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀│"
-CELL 18 000..001 symbol="│" fg=Indexed(242) bg=Indexed(236) mod=NONE diff=None
-CELL 18 001..079 symbol="▀" fg=Indexed(236) bg=Indexed(236) mod=NONE diff=None
-CELL 18 079..080 symbol="│" fg=Indexed(242) bg=Indexed(236) mod=NONE diff=None
 TEXT 19 "│▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀│"
-CELL 19 000..001 symbol="│" fg=Indexed(242) bg=Indexed(236) mod=NONE diff=None
-CELL 19 001..079 symbol="▀" fg=Indexed(236) bg=Indexed(236) mod=NONE diff=None
-CELL 19 079..080 symbol="│" fg=Indexed(242) bg=Indexed(236) mod=NONE diff=None
-TEXT 20 "└─bind warning · 86 0/64───w scope · a all · f freezer · q / Esc quit · ? help─┘"
-CELL 20 000..001 symbol="└" fg=Indexed(242) bg=Indexed(236) mod=NONE diff=None
-CELL 20 001..002 symbol="─" fg=Indexed(242) bg=Indexed(236) mod=NONE diff=None
-CELL 20 002..003 symbol="b" fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 003..004 symbol="i" fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 004..005 symbol="n" fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 005..006 symbol="d" fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 006..007 symbol=" " fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 007..008 symbol="w" fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 008..009 symbol="a" fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 009..010 symbol="r" fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 010..011 symbol="n" fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 011..012 symbol="i" fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 012..013 symbol="n" fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 013..014 symbol="g" fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 014..015 symbol=" " fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 015..016 symbol="·" fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 016..017 symbol=" " fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 017..018 symbol="8" fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 018..019 symbol="6" fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 019..020 symbol=" " fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 020..021 symbol="0" fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 021..022 symbol="/" fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 022..023 symbol="6" fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 023..024 symbol="4" fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 024..027 symbol="─" fg=Indexed(242) bg=Indexed(236) mod=NONE diff=None
-CELL 20 027..028 symbol="w" fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 028..029 symbol=" " fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 029..030 symbol="s" fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 030..031 symbol="c" fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 031..032 symbol="o" fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 032..033 symbol="p" fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 033..034 symbol="e" fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 034..035 symbol=" " fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 035..036 symbol="·" fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 036..037 symbol=" " fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 037..038 symbol="a" fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 038..039 symbol=" " fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 039..040 symbol="a" fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 040..042 symbol="l" fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 042..043 symbol=" " fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 043..044 symbol="·" fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 044..045 symbol=" " fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 045..046 symbol="f" fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 046..047 symbol=" " fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 047..048 symbol="f" fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 048..049 symbol="r" fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 049..051 symbol="e" fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 051..052 symbol="z" fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 052..053 symbol="e" fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 053..054 symbol="r" fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 054..055 symbol=" " fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 055..056 symbol="·" fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 056..057 symbol=" " fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 057..058 symbol="q" fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 058..059 symbol=" " fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 059..060 symbol="/" fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 060..061 symbol=" " fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 061..062 symbol="E" fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 062..063 symbol="s" fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 063..064 symbol="c" fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 064..065 symbol=" " fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 065..066 symbol="q" fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 066..067 symbol="u" fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 067..068 symbol="i" fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 068..069 symbol="t" fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 069..070 symbol=" " fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 070..071 symbol="·" fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 071..072 symbol=" " fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 072..073 symbol="?" fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 073..074 symbol=" " fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 074..075 symbol="h" fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 075..076 symbol="e" fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 076..077 symbol="l" fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 077..078 symbol="p" fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
-CELL 20 078..079 symbol="─" fg=Indexed(242) bg=Indexed(236) mod=NONE diff=None
-CELL 20 079..080 symbol="┘" fg=Indexed(242) bg=Indexed(236) mod=NONE diff=None
+TEXT 20 "└─q / Esc quit · ? help · 86 0/64 · f freezer · w scope · a all · R recap──────┘"
 TEXT 21 "┌Kitchen status · 0-0/0 · 0 blocked────────────────────────────────────────────┐"
-CELL 21 000..001 symbol="┌" fg=Reset bg=Reset mod=NONE diff=None
-CELL 21 001..002 symbol="K" fg=Reset bg=Reset mod=NONE diff=None
-CELL 21 002..003 symbol="i" fg=Reset bg=Reset mod=NONE diff=None
-CELL 21 003..004 symbol="t" fg=Reset bg=Reset mod=NONE diff=None
-CELL 21 004..005 symbol="c" fg=Reset bg=Reset mod=NONE diff=None
-CELL 21 005..006 symbol="h" fg=Reset bg=Reset mod=NONE diff=None
-CELL 21 006..007 symbol="e" fg=Reset bg=Reset mod=NONE diff=None
-CELL 21 007..008 symbol="n" fg=Reset bg=Reset mod=NONE diff=None
-CELL 21 008..009 symbol=" " fg=Reset bg=Reset mod=NONE diff=None
-CELL 21 009..010 symbol="s" fg=Reset bg=Reset mod=NONE diff=None
-CELL 21 010..011 symbol="t" fg=Reset bg=Reset mod=NONE diff=None
-CELL 21 011..012 symbol="a" fg=Reset bg=Reset mod=NONE diff=None
-CELL 21 012..013 symbol="t" fg=Reset bg=Reset mod=NONE diff=None
-CELL 21 013..014 symbol="u" fg=Reset bg=Reset mod=NONE diff=None
-CELL 21 014..015 symbol="s" fg=Reset bg=Reset mod=NONE diff=None
-CELL 21 015..016 symbol=" " fg=Reset bg=Reset mod=NONE diff=None
-CELL 21 016..017 symbol="·" fg=Reset bg=Reset mod=NONE diff=None
-CELL 21 017..018 symbol=" " fg=Reset bg=Reset mod=NONE diff=None
-CELL 21 018..019 symbol="0" fg=Reset bg=Reset mod=NONE diff=None
-CELL 21 019..020 symbol="-" fg=Reset bg=Reset mod=NONE diff=None
-CELL 21 020..021 symbol="0" fg=Reset bg=Reset mod=NONE diff=None
-CELL 21 021..022 symbol="/" fg=Reset bg=Reset mod=NONE diff=None
-CELL 21 022..023 symbol="0" fg=Reset bg=Reset mod=NONE diff=None
-CELL 21 023..024 symbol=" " fg=Reset bg=Reset mod=NONE diff=None
-CELL 21 024..025 symbol="·" fg=Reset bg=Reset mod=NONE diff=None
-CELL 21 025..026 symbol=" " fg=Reset bg=Reset mod=NONE diff=None
-CELL 21 026..027 symbol="0" fg=Reset bg=Reset mod=NONE diff=None
-CELL 21 027..028 symbol=" " fg=Reset bg=Reset mod=NONE diff=None
-CELL 21 028..029 symbol="b" fg=Reset bg=Reset mod=NONE diff=None
-CELL 21 029..030 symbol="l" fg=Reset bg=Reset mod=NONE diff=None
-CELL 21 030..031 symbol="o" fg=Reset bg=Reset mod=NONE diff=None
-CELL 21 031..032 symbol="c" fg=Reset bg=Reset mod=NONE diff=None
-CELL 21 032..033 symbol="k" fg=Reset bg=Reset mod=NONE diff=None
-CELL 21 033..034 symbol="e" fg=Reset bg=Reset mod=NONE diff=None
-CELL 21 034..035 symbol="d" fg=Reset bg=Reset mod=NONE diff=None
-CELL 21 035..079 symbol="─" fg=Reset bg=Reset mod=NONE diff=None
-CELL 21 079..080 symbol="┐" fg=Reset bg=Reset mod=NONE diff=None
 TEXT 22 "│   AGENT             KIND    PANE    WORKSPACE STATE                 ELAPSED  │"
-CELL 22 000..001 symbol="│" fg=Reset bg=Reset mod=NONE diff=None
-CELL 22 001..004 symbol=" " fg=Reset bg=Reset mod=BOLD diff=None
-CELL 22 004..005 symbol="A" fg=Reset bg=Reset mod=BOLD diff=None
-CELL 22 005..006 symbol="G" fg=Reset bg=Reset mod=BOLD diff=None
-CELL 22 006..007 symbol="E" fg=Reset bg=Reset mod=BOLD diff=None
-CELL 22 007..008 symbol="N" fg=Reset bg=Reset mod=BOLD diff=None
-CELL 22 008..009 symbol="T" fg=Reset bg=Reset mod=BOLD diff=None
-CELL 22 009..022 symbol=" " fg=Reset bg=Reset mod=BOLD diff=None
-CELL 22 022..023 symbol="K" fg=Reset bg=Reset mod=BOLD diff=None
-CELL 22 023..024 symbol="I" fg=Reset bg=Reset mod=BOLD diff=None
-CELL 22 024..025 symbol="N" fg=Reset bg=Reset mod=BOLD diff=None
-CELL 22 025..026 symbol="D" fg=Reset bg=Reset mod=BOLD diff=None
-CELL 22 026..030 symbol=" " fg=Reset bg=Reset mod=BOLD diff=None
-CELL 22 030..031 symbol="P" fg=Reset bg=Reset mod=BOLD diff=None
-CELL 22 031..032 symbol="A" fg=Reset bg=Reset mod=BOLD diff=None
-CELL 22 032..033 symbol="N" fg=Reset bg=Reset mod=BOLD diff=None
-CELL 22 033..034 symbol="E" fg=Reset bg=Reset mod=BOLD diff=None
-CELL 22 034..038 symbol=" " fg=Reset bg=Reset mod=BOLD diff=None
-CELL 22 038..039 symbol="W" fg=Reset bg=Reset mod=BOLD diff=None
-CELL 22 039..040 symbol="O" fg=Reset bg=Reset mod=BOLD diff=None
-CELL 22 040..041 symbol="R" fg=Reset bg=Reset mod=BOLD diff=None
-CELL 22 041..042 symbol="K" fg=Reset bg=Reset mod=BOLD diff=None
-CELL 22 042..043 symbol="S" fg=Reset bg=Reset mod=BOLD diff=None
-CELL 22 043..044 symbol="P" fg=Reset bg=Reset mod=BOLD diff=None
-CELL 22 044..045 symbol="A" fg=Reset bg=Reset mod=BOLD diff=None
-CELL 22 045..046 symbol="C" fg=Reset bg=Reset mod=BOLD diff=None
-CELL 22 046..047 symbol="E" fg=Reset bg=Reset mod=BOLD diff=None
-CELL 22 047..048 symbol=" " fg=Reset bg=Reset mod=BOLD diff=None
-CELL 22 048..049 symbol="S" fg=Reset bg=Reset mod=BOLD diff=None
-CELL 22 049..050 symbol="T" fg=Reset bg=Reset mod=BOLD diff=None
-CELL 22 050..051 symbol="A" fg=Reset bg=Reset mod=BOLD diff=None
-CELL 22 051..052 symbol="T" fg=Reset bg=Reset mod=BOLD diff=None
-CELL 22 052..053 symbol="E" fg=Reset bg=Reset mod=BOLD diff=None
-CELL 22 053..070 symbol=" " fg=Reset bg=Reset mod=BOLD diff=None
-CELL 22 070..071 symbol="E" fg=Reset bg=Reset mod=BOLD diff=None
-CELL 22 071..072 symbol="L" fg=Reset bg=Reset mod=BOLD diff=None
-CELL 22 072..073 symbol="A" fg=Reset bg=Reset mod=BOLD diff=None
-CELL 22 073..074 symbol="P" fg=Reset bg=Reset mod=BOLD diff=None
-CELL 22 074..075 symbol="S" fg=Reset bg=Reset mod=BOLD diff=None
-CELL 22 075..076 symbol="E" fg=Reset bg=Reset mod=BOLD diff=None
-CELL 22 076..077 symbol="D" fg=Reset bg=Reset mod=BOLD diff=None
-CELL 22 077..079 symbol=" " fg=Reset bg=Reset mod=BOLD diff=None
-CELL 22 079..080 symbol="│" fg=Reset bg=Reset mod=NONE diff=None
 TEXT 23 "└──────────────────────────────────────────────────────────────────────────────┘"
-CELL 23 000..001 symbol="└" fg=Reset bg=Reset mod=NONE diff=None
-CELL 23 001..079 symbol="─" fg=Reset bg=Reset mod=NONE diff=None
-CELL 23 079..080 symbol="┘" fg=Reset bg=Reset mod=NONE diff=None
+STYLE 00 000..080 fg=Indexed(242) bg=Indexed(235) mod=NONE diff=None
+STYLE 01 000..001 fg=Indexed(242) bg=Indexed(235) mod=NONE diff=None
+STYLE 01 001..002 fg=Indexed(235) bg=Indexed(235) mod=NONE diff=None
+STYLE 01 002..021 fg=Indexed(230) bg=Indexed(235) mod=BOLD diff=None
+STYLE 01 021..079 fg=Indexed(235) bg=Indexed(235) mod=NONE diff=None
+STYLE 01 079..080 fg=Indexed(242) bg=Indexed(235) mod=NONE diff=None
+STYLE 02 000..001 fg=Indexed(242) bg=Indexed(235) mod=NONE diff=None
+STYLE 02 001..002 fg=Indexed(235) bg=Indexed(235) mod=NONE diff=None
+STYLE 02 002..071 fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
+STYLE 02 071..079 fg=Indexed(235) bg=Indexed(235) mod=NONE diff=None
+STYLE 02 079..080 fg=Indexed(242) bg=Indexed(235) mod=NONE diff=None
+STYLE 03 000..001 fg=Indexed(242) bg=Indexed(235) mod=NONE diff=None
+STYLE 03 001..002 fg=Indexed(235) bg=Indexed(235) mod=NONE diff=None
+STYLE 03 002..050 fg=Indexed(246) bg=Indexed(235) mod=NONE diff=None
+STYLE 03 050..052 fg=Indexed(235) bg=Indexed(235) mod=NONE diff=None
+STYLE 03 052..053 fg=Indexed(242) bg=Indexed(22) mod=NONE diff=None
+STYLE 03 053..063 fg=Indexed(136) bg=Indexed(22) mod=BOLD diff=None
+STYLE 03 063..078 fg=Indexed(242) bg=Indexed(22) mod=NONE diff=None
+STYLE 03 078..079 fg=Indexed(235) bg=Indexed(235) mod=NONE diff=None
+STYLE 03 079..080 fg=Indexed(242) bg=Indexed(235) mod=NONE diff=None
+STYLE 04 000..001 fg=Indexed(242) bg=Indexed(235) mod=NONE diff=None
+STYLE 04 001..002 fg=Indexed(235) bg=Indexed(235) mod=NONE diff=None
+STYLE 04 002..050 fg=Indexed(245) bg=Indexed(240) mod=NONE diff=None
+STYLE 04 050..051 fg=Indexed(235) bg=Indexed(232) mod=NONE diff=None
+STYLE 04 051..052 fg=Indexed(235) bg=Indexed(235) mod=NONE diff=None
+STYLE 04 052..053 fg=Indexed(242) bg=Indexed(22) mod=NONE diff=None
+STYLE 04 053..077 fg=Indexed(22) bg=Indexed(22) mod=NONE diff=None
+STYLE 04 077..078 fg=Indexed(242) bg=Indexed(22) mod=NONE diff=None
+STYLE 04 078..079 fg=Indexed(235) bg=Indexed(235) mod=NONE diff=None
+STYLE 04 079..080 fg=Indexed(242) bg=Indexed(235) mod=NONE diff=None
+STYLE 05 000..001 fg=Indexed(242) bg=Indexed(235) mod=NONE diff=None
+STYLE 05 001..003 fg=Indexed(235) bg=Indexed(235) mod=NONE diff=None
+STYLE 05 003..051 fg=Indexed(232) bg=Indexed(235) mod=NONE diff=None
+STYLE 05 051..052 fg=Indexed(235) bg=Indexed(235) mod=NONE diff=None
+STYLE 05 052..053 fg=Indexed(242) bg=Indexed(22) mod=NONE diff=None
+STYLE 05 053..077 fg=Indexed(22) bg=Indexed(22) mod=NONE diff=None
+STYLE 05 077..078 fg=Indexed(242) bg=Indexed(22) mod=NONE diff=None
+STYLE 05 078..079 fg=Indexed(235) bg=Indexed(235) mod=NONE diff=None
+STYLE 05 079..080 fg=Indexed(242) bg=Indexed(235) mod=NONE diff=None
+STYLE 06 000..001 fg=Indexed(242) bg=Indexed(235) mod=NONE diff=None
+STYLE 06 001..052 fg=Indexed(235) bg=Indexed(235) mod=NONE diff=None
+STYLE 06 052..053 fg=Indexed(242) bg=Indexed(22) mod=NONE diff=None
+STYLE 06 053..077 fg=Indexed(22) bg=Indexed(22) mod=NONE diff=None
+STYLE 06 077..078 fg=Indexed(242) bg=Indexed(22) mod=NONE diff=None
+STYLE 06 078..079 fg=Indexed(235) bg=Indexed(235) mod=NONE diff=None
+STYLE 06 079..080 fg=Indexed(242) bg=Indexed(235) mod=NONE diff=None
+STYLE 07 000..001 fg=Indexed(242) bg=Indexed(235) mod=NONE diff=None
+STYLE 07 001..052 fg=Indexed(235) bg=Indexed(235) mod=NONE diff=None
+STYLE 07 052..053 fg=Indexed(242) bg=Indexed(22) mod=NONE diff=None
+STYLE 07 053..077 fg=Indexed(22) bg=Indexed(22) mod=NONE diff=None
+STYLE 07 077..078 fg=Indexed(242) bg=Indexed(22) mod=NONE diff=None
+STYLE 07 078..079 fg=Indexed(235) bg=Indexed(235) mod=NONE diff=None
+STYLE 07 079..080 fg=Indexed(242) bg=Indexed(235) mod=NONE diff=None
+STYLE 08 000..001 fg=Indexed(242) bg=Indexed(235) mod=NONE diff=None
+STYLE 08 001..052 fg=Indexed(235) bg=Indexed(235) mod=NONE diff=None
+STYLE 08 052..053 fg=Indexed(242) bg=Indexed(22) mod=NONE diff=None
+STYLE 08 053..077 fg=Indexed(22) bg=Indexed(22) mod=NONE diff=None
+STYLE 08 077..078 fg=Indexed(242) bg=Indexed(22) mod=NONE diff=None
+STYLE 08 078..079 fg=Indexed(235) bg=Indexed(235) mod=NONE diff=None
+STYLE 08 079..080 fg=Indexed(242) bg=Indexed(235) mod=NONE diff=None
+STYLE 09 000..001 fg=Indexed(242) bg=Indexed(235) mod=NONE diff=None
+STYLE 09 001..052 fg=Indexed(235) bg=Indexed(235) mod=NONE diff=None
+STYLE 09 052..078 fg=Indexed(242) bg=Indexed(22) mod=NONE diff=None
+STYLE 09 078..079 fg=Indexed(235) bg=Indexed(235) mod=NONE diff=None
+STYLE 09 079..080 fg=Indexed(242) bg=Indexed(235) mod=NONE diff=None
+STYLE 10 000..001 fg=Indexed(242) bg=Indexed(236) mod=NONE diff=None
+STYLE 10 001..079 fg=Indexed(239) bg=Indexed(236) mod=NONE diff=None
+STYLE 10 079..080 fg=Indexed(242) bg=Indexed(236) mod=NONE diff=None
+STYLE 11 000..001 fg=Indexed(242) bg=Indexed(236) mod=NONE diff=None
+STYLE 11 001..079 fg=Indexed(236) bg=Indexed(236) mod=NONE diff=None
+STYLE 11 079..080 fg=Indexed(242) bg=Indexed(236) mod=NONE diff=None
+STYLE 12 000..001 fg=Indexed(242) bg=Indexed(236) mod=NONE diff=None
+STYLE 12 001..079 fg=Indexed(236) bg=Indexed(236) mod=NONE diff=None
+STYLE 12 079..080 fg=Indexed(242) bg=Indexed(236) mod=NONE diff=None
+STYLE 13 000..001 fg=Indexed(242) bg=Indexed(236) mod=NONE diff=None
+STYLE 13 001..079 fg=Indexed(236) bg=Indexed(236) mod=NONE diff=None
+STYLE 13 079..080 fg=Indexed(242) bg=Indexed(236) mod=NONE diff=None
+STYLE 14 000..001 fg=Indexed(242) bg=Indexed(236) mod=NONE diff=None
+STYLE 14 001..079 fg=Indexed(236) bg=Indexed(236) mod=NONE diff=None
+STYLE 14 079..080 fg=Indexed(242) bg=Indexed(236) mod=NONE diff=None
+STYLE 15 000..001 fg=Indexed(242) bg=Indexed(236) mod=NONE diff=None
+STYLE 15 001..079 fg=Indexed(236) bg=Indexed(236) mod=NONE diff=None
+STYLE 15 079..080 fg=Indexed(242) bg=Indexed(236) mod=NONE diff=None
+STYLE 16 000..001 fg=Indexed(242) bg=Indexed(236) mod=NONE diff=None
+STYLE 16 001..079 fg=Indexed(236) bg=Indexed(236) mod=NONE diff=None
+STYLE 16 079..080 fg=Indexed(242) bg=Indexed(236) mod=NONE diff=None
+STYLE 17 000..001 fg=Indexed(242) bg=Indexed(236) mod=NONE diff=None
+STYLE 17 001..079 fg=Indexed(236) bg=Indexed(236) mod=NONE diff=None
+STYLE 17 079..080 fg=Indexed(242) bg=Indexed(236) mod=NONE diff=None
+STYLE 18 000..001 fg=Indexed(242) bg=Indexed(236) mod=NONE diff=None
+STYLE 18 001..079 fg=Indexed(236) bg=Indexed(236) mod=NONE diff=None
+STYLE 18 079..080 fg=Indexed(242) bg=Indexed(236) mod=NONE diff=None
+STYLE 19 000..001 fg=Indexed(242) bg=Indexed(236) mod=NONE diff=None
+STYLE 19 001..079 fg=Indexed(236) bg=Indexed(236) mod=NONE diff=None
+STYLE 19 079..080 fg=Indexed(242) bg=Indexed(236) mod=NONE diff=None
+STYLE 20 000..002 fg=Indexed(242) bg=Indexed(236) mod=NONE diff=None
+STYLE 20 002..073 fg=Indexed(246) bg=Indexed(236) mod=NONE diff=None
+STYLE 20 073..080 fg=Indexed(242) bg=Indexed(236) mod=NONE diff=None
+STYLE 22 001..079 fg=Reset bg=Reset mod=BOLD diff=None

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { resumeBellAudio } from "../sound/bell";
+import { durations } from "../state/settings-storage";
+import { themeChoices } from "../theme/theme";
 import type { Settings } from "../state/store";
 import { FocusedPanel, type PanelAnchorSource } from "./panel-support";
 
@@ -38,70 +39,71 @@ export function SettingsPanel({
   onClose(): void;
   avoid?: PanelAnchorSource;
 }) {
-  const toggleSound = () => {
-    if (!settings.sound) void resumeBellAudio();
-    onChange({ sound: !settings.sound });
-  };
   const [permissionStatus, setPermissionStatus] = useState("");
-  const request = useRef(0);
-  const pending = useRef(false);
+  const pending = useRef<symbol | null>(null);
   useEffect(
     () => () => {
-      request.current++;
+      pending.current = null;
     },
     [],
   );
-  const toggleNotifications = () => {
-    const generation = ++request.current;
+  const toggleNotifications = async () => {
     if (pending.current) {
-      pending.current = false;
+      pending.current = null;
       setPermissionStatus("Permission request cancelled");
       return;
     }
     if (settings.desktopNotifications) {
       onChange({ desktopNotifications: false });
-      setPermissionStatus("Desktop notifications off");
+      setPermissionStatus("");
       return;
     }
     if (typeof Notification === "undefined") {
-      setPermissionStatus(
-        "Desktop notifications are unavailable in this browser",
-      );
-      return;
-    }
-    if (Notification.permission === "granted") {
-      onChange({ desktopNotifications: true });
-      setPermissionStatus("Desktop notifications on while this page is open");
+      setPermissionStatus("Notifications unavailable in this browser");
       return;
     }
     if (Notification.permission === "denied") {
-      setPermissionStatus("Notifications are blocked by browser settings");
+      setPermissionStatus("Notifications blocked in browser settings");
       return;
     }
-    try {
-      pending.current = true;
-      void Notification.requestPermission()
-        .then((permission) => {
-          if (request.current !== generation) return;
-          pending.current = false;
-          if (permission === "granted") {
-            onChange({ desktopNotifications: true });
-            setPermissionStatus(
-              "Desktop notifications on while this page is open",
-            );
-          } else setPermissionStatus("Notifications were not allowed");
-        })
-        .catch(() => {
-          if (request.current === generation) {
-            pending.current = false;
-            setPermissionStatus("Permission request failed");
-          }
-        });
-    } catch {
-      pending.current = false;
-      setPermissionStatus("Permission request failed");
+    if (Notification.permission !== "granted") {
+      const request = Symbol();
+      pending.current = request;
+      setPermissionStatus(
+        "Waiting for browser permission. Press again to cancel.",
+      );
+      let permission;
+      try {
+        permission = await Notification.requestPermission();
+      } catch {
+        if (pending.current !== request) return;
+        pending.current = null;
+        setPermissionStatus("Permission request failed");
+        return;
+      }
+      if (pending.current !== request) return;
+      pending.current = null;
+      if (permission !== "granted") {
+        setPermissionStatus("Notifications were not allowed");
+        return;
+      }
     }
+    onChange({ desktopNotifications: true });
+    setPermissionStatus("");
   };
+  const duration = (key: keyof typeof durations, label: string) => (
+    <select
+      aria-label={label}
+      value={settings[key]}
+      onChange={(event) => onChange({ [key]: Number(event.target.value) })}
+    >
+      {durations[key].map((ms) => (
+        <option key={ms} value={ms}>
+          {ms < 60_000 ? `${ms / 1000} sec` : `${ms / 60_000} min`}
+        </option>
+      ))}
+    </select>
+  );
   return (
     <FocusedPanel
       className="panel settingsPanel"
@@ -119,16 +121,19 @@ export function SettingsPanel({
           ✕
         </button>
       </header>
-      <SettingRow title="Service bell" note="Single ding when an agent blocks">
+      <SettingRow
+        title="Service bell"
+        note="Live only. Ding when blocked and at each reminder."
+      >
         <Toggle
           label="Service bell"
           on={settings.sound}
-          onChange={toggleSound}
+          onChange={() => onChange({ sound: !settings.sound })}
         />
       </SettingRow>
       <SettingRow
         title="Desktop notifications"
-        note="Optional, generic blocked alerts while this page is open and hidden"
+        note="Blocked counts only, while this tab is hidden"
       >
         <Toggle
           label="Desktop notifications"
@@ -140,12 +145,12 @@ export function SettingsPanel({
         {settings.desktopNotifications &&
         (typeof Notification === "undefined" ||
           Notification.permission !== "granted")
-          ? "Browser permission does not allow notifications; check browser settings"
+          ? "Browser permission does not allow notifications"
           : settings.desktopNotifications && notificationDeliveryFailed
-            ? "Last notification delivery failed; check browser or OS settings"
+            ? "Last notification delivery failed. Check system settings."
             : permissionStatus ||
               (settings.desktopNotifications
-                ? "Enabled; browser and OS delivery may vary"
+                ? "On for this tab. Delivery depends on your browser."
                 : "Off by default")}
       </small>
       <SettingRow
@@ -161,13 +166,7 @@ export function SettingsPanel({
       <section className="settingBlock">
         <b>Theme</b>
         <div className="segments">
-          {(
-            [
-              ["light", "Light"],
-              ["dark", "Dinner"],
-              ["system", "System"],
-            ] as const
-          ).map(([value, label]) => (
+          {themeChoices.map(([value, label]) => (
             <button
               key={value}
               aria-pressed={settings.theme === value}
@@ -182,47 +181,16 @@ export function SettingsPanel({
         title="Done timeout"
         note="Also applies to dishes already plated, preserving elapsed time"
       >
-        <select
-          aria-label="Done timeout"
-          value={settings.doneTimeoutMs}
-          onChange={(event) =>
-            onChange({ doneTimeoutMs: Number(event.target.value) })
-          }
-        >
-          <option value={300000}>5 min</option>
-          <option value={600000}>10 min</option>
-          <option value={1200000}>20 min</option>
-        </select>
+        {duration("doneTimeoutMs", "Done timeout")}
       </SettingRow>
       <section className="settingBlock">
         <b>Blocked escalation</b>
         <label>
-          Faster bell after{" "}
-          <select
-            aria-label="Faster bell after"
-            value={settings.escalationFastMs}
-            onChange={(event) =>
-              onChange({ escalationFastMs: Number(event.target.value) })
-            }
-          >
-            <option value={30000}>30 sec</option>
-            <option value={60000}>1 min</option>
-            <option value={120000}>2 min</option>
-          </select>
+          Faster bell after {duration("escalationFastMs", "Faster bell after")}
         </label>
         <label>
           Screen-edge glow after{" "}
-          <select
-            aria-label="Screen-edge glow after"
-            value={settings.escalationVignetteMs}
-            onChange={(event) =>
-              onChange({ escalationVignetteMs: Number(event.target.value) })
-            }
-          >
-            <option value={180000}>3 min</option>
-            <option value={300000}>5 min</option>
-            <option value={600000}>10 min</option>
-          </select>
+          {duration("escalationVignetteMs", "Screen-edge glow after")}
         </label>
       </section>
     </FocusedPanel>

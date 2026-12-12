@@ -37,6 +37,7 @@
   font-family: "Instrument Sans", sans-serif;
 }
 .appShell {
+  --signWidth: min(196px, 22vw - 8px);
   font-family: var(--fontChrome);
   color: var(--text);
 }
@@ -111,53 +112,84 @@ summary:focus-visible {
   pointer-events: none;
 }
 .stationTooltip {
+  --edge: var(--signSpace, 8px);
+  --width: min(234px, 100vw - 2 * var(--edge));
+  --left: clamp(
+    var(--edge),
+    var(--tooltipAnchor) - var(--width) / 2,
+    100vw - var(--width) - var(--edge)
+  );
   position: fixed;
-  left: clamp(118px, var(--tooltipAnchor), calc(100vw - 118px));
-  transform: translate(-50%, -100%);
+  width: var(--width);
+  left: var(--left);
+  transform: translateY(-100%);
   z-index: 10;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  width: max-content;
-  max-width: min(220px, calc(100vw - 16px));
-  padding: 9px var(--spaceRowSmall);
-  color: var(--buttonText);
+  display: grid;
+  gap: 1px;
+  padding: 6px 8px;
+  font-size: var(--fontSecondarySize);
+  line-height: 1.2;
+  color: var(--tooltipSecondary);
   background: var(--tooltip);
   border-radius: var(--radiusTooltip);
-  pointer-events: none;
+  cursor: pointer;
   box-shadow: var(--shadow);
-}
-.stationTooltip[data-placement="below"] {
-  transform: translate(-50%, 0);
 }
 .stationTooltip::after {
   content: "";
   position: absolute;
-  left: 50%;
+  left: clamp(8px, var(--tooltipAnchor) - var(--left), 100% - 8px);
   top: 100%;
   transform: translateX(-50%);
   border: 6px solid transparent;
   border-top-color: var(--tooltip);
 }
-.stationTooltip[data-placement="below"]::after {
-  top: auto;
-  bottom: 100%;
-  border-top-color: transparent;
-  border-bottom-color: var(--tooltip);
-}
 .stationTooltip strong {
+  display: flex;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+  color: var(--buttonText);
   font-size: var(--fontRowLabelSize);
   font-weight: var(--fontRowLabelWeight);
 }
-.stationTooltip span {
-  font-size: var(--fontSecondarySize);
-  font-weight: var(--fontSecondaryWeight);
-  color: var(--tooltipSecondary);
+.stationTooltip bdi {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.stationTooltip bdi:first-child {
+  flex: 1;
 }
 .stationTooltip time {
-  font-size: var(--fontSecondarySize);
-  color: var(--tooltipSecondary);
   font-variant-numeric: var(--fontNumericVariant);
+}
+/* Keep covers opaque unless the browser and the reader allow transparency. */
+@supports (backdrop-filter: blur(1px)) {
+  @media not (prefers-reduced-transparency: reduce) {
+    .appShell {
+      --sheet: var(--panelSoft);
+      --glass: var(--surface);
+      --blur: blur(var(--surfaceBlur));
+    }
+  }
+}
+:is(
+  .panel,
+  .serviceRecap > div,
+  .visualExplorer,
+  .visualTuiFigure,
+  .freezerInspector,
+  .demoPlacard,
+  .kitchenPager
+) {
+  background: var(--glass, var(--panel));
+  border: 1px solid var(--borderSoft);
+  border-radius: var(--radiusSmall);
+  backdrop-filter: var(--blur, none);
+}
+:is(.panel, .serviceRecap > div, .freezerInspector, .visualExplorer) {
+  background: var(--sheet, var(--panel));
 }
 .panel {
   position: fixed;
@@ -168,9 +200,6 @@ summary:focus-visible {
   width: var(--panelWidth);
   max-height: calc(100dvh - 160px);
   color: var(--text);
-  background: var(--panel);
-  border: 1px solid var(--border);
-  border-radius: var(--radiusPanel);
   overflow-y: auto;
 }
 .panelHeader,
@@ -180,8 +209,18 @@ summary:focus-visible {
   justify-content: space-between;
   padding: var(--spacePanel) var(--spacePanel) 0;
 }
+.panelHeader {
+  padding: 8px var(--spaceRow) 0;
+}
+.panelHeader > div {
+  flex: 1;
+  min-width: 0;
+}
 .panelHeader h2 {
   margin: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-size: var(--fontTitleSize);
   font-weight: var(--fontTitleWeight);
 }
@@ -198,9 +237,11 @@ summary:focus-visible {
   display: flex;
   align-items: center;
   gap: 6px;
-  margin-top: 6px;
+  margin-top: 2px;
 }
 .stateChip i {
+  background: currentColor;
+  flex: none;
   width: 8px;
   height: 8px;
 }
@@ -209,12 +250,14 @@ summary:focus-visible {
   font-weight: var(--fontRowLabelWeight);
   letter-spacing: 0.3px;
 }
+.stateChip span:last-child {
+  display: none;
+}
 .facts {
   display: flex;
   flex-direction: column;
-  gap: var(--spaceRowSmall);
-  padding: var(--spacePanel);
-  border-bottom: 1px solid var(--hairline);
+  gap: 4px;
+  padding: 4px var(--spaceRow) 6px;
 }
 .fact {
   display: flex;
@@ -229,7 +272,7 @@ summary:focus-visible {
 .fact b {
   max-width: 180px;
   color: var(--text);
-  font-weight: 500;
+  font-weight: var(--fontRowLabelWeight);
   text-align: right;
   overflow-wrap: anywhere;
   font-variant-numeric: var(--fontNumericVariant);
@@ -246,6 +289,9 @@ summary:focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: -2px;
 }
+.locatorFact {
+  align-items: center;
+}
 .locatorFact > span {
   flex: none;
 }
@@ -255,25 +301,21 @@ summary:focus-visible {
   min-width: 0;
   max-width: none;
   flex: 1;
-  gap: 4px;
+  justify-content: flex-end;
+  gap: 8px;
 }
 .copyLocator {
+  width: 60px;
   min-width: 44px;
   min-height: 44px;
   flex: none;
-}
-.copyStatus {
-  min-height: 1em;
-  padding: 0 var(--spacePanel);
-  color: var(--secondary);
-  font-size: var(--fontSecondarySize);
-}
-.copyStatusAttempt {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip-path: inset(50%);
+  cursor: pointer;
+  font: inherit;
+  font-weight: var(--fontRowLabelWeight);
+  background: var(--chip);
+  border: 0;
+  border-radius: var(--radiusSmall);
+  color: var(--text);
 }
 .fact .mono,
 .mono {
@@ -286,74 +328,63 @@ summary:focus-visible {
   font-weight: 600;
 }
 .sessionHistory {
-  padding: var(--spaceRow) var(--spacePanel);
-  border-bottom: 1px solid var(--hairline);
+  border-top: 1px solid var(--hairline);
+  padding: 0 var(--spaceRow);
+  font-size: var(--fontSecondarySize);
 }
-.sessionHistory h3 {
-  margin: 0 0 10px;
-  color: var(--secondary);
-  font-size: var(--fontSectionSize);
-  font-weight: var(--fontSectionWeight);
-  letter-spacing: 0.6px;
+.sessionHistory summary {
+  cursor: pointer;
+  padding: 10px 0;
+  font-weight: var(--fontRowLabelWeight);
 }
 .sessionHistory p {
-  margin: 0 0 10px;
-  color: var(--tertiary);
-  font-size: 11px;
+  margin: 0 0 var(--spaceRowSmall);
+  color: var(--secondary);
 }
-.historyStrip {
-  display: flex;
-  gap: 2px;
-  width: 100%;
-  height: 18px;
-  margin: 0;
-  padding: 0;
-  overflow: hidden;
-  border-radius: 3px;
-  background: var(--chip);
+.sessionHistory ul {
   list-style: none;
+  margin: 0 0 var(--spaceRowSmall);
+  padding: 0;
 }
-.historyStrip li {
+.sessionHistory li {
   display: flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 1px;
-  height: 18px;
-  overflow: hidden;
-  color: var(--buttonText);
-  font-size: 8px;
-  font-weight: 700;
-  white-space: nowrap;
+  align-items: baseline;
+  gap: var(--spaceRowSmall);
+  padding: 5px 0;
 }
-.historyStrip li span {
-  padding: 0 2px;
-  color: var(--text);
-  background: var(--panel);
-}
-.historyStrip li[data-state="unknown"] {
-  background: repeating-linear-gradient(
-    135deg,
-    var(--secondary) 0 3px,
-    var(--chip) 3px 6px
-  );
-}
-.historyStrip li[data-state="gap"] {
-  background: repeating-linear-gradient(
-    90deg,
-    var(--hairline) 0 2px,
-    transparent 2px 5px
-  );
-}
-.historyTimes {
-  display: flex;
-  justify-content: space-between;
-  margin-top: 6px;
-  color: var(--tertiary);
-  font-size: 11px;
+.sessionHistory time {
+  flex: none;
   font-variant-numeric: var(--fontNumericVariant);
+  color: var(--secondary);
 }
-.panel > :last-child {
-  border-bottom: 0;
+/* Keep the pane and its copy action within reach in short windows. */
+@media (max-height: 480px) {
+  .panelHeader,
+  .facts {
+    padding-top: 0;
+  }
+  .panelHeader > div {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .panelHeader h2 {
+    flex: 1;
+    font-size: var(--fontValueSize);
+  }
+  .panelHeader button {
+    padding-block: 0;
+    line-height: 18px;
+  }
+  .stateChip {
+    margin-top: 0;
+  }
+  .stateChip span:first-of-type {
+    display: none;
+  }
+  .stateChip span:last-child {
+    display: inline;
+  }
 }
 .settingsPanel {
   top: auto;
@@ -464,178 +495,94 @@ summary:focus-visible {
   box-shadow: var(--shadowSmall);
   font-weight: 600;
 }
-.settingsTrigger {
-  position: static;
-  z-index: 8;
-  right: 14px;
-  bottom: 12px;
-  min-width: 44px;
-  min-height: 44px;
-  padding: 5px 11px;
-  border: 1px solid var(--borderSoft);
-  border-radius: var(--radiusSmall);
-  color: var(--textMuted);
-  background: var(--panelSoft);
-  cursor: pointer;
-  font-size: var(--fontSecondarySize);
-}
-.settingsTrigger:hover {
-  color: var(--text);
-  border-color: var(--border);
-}
-.freezerTrigger {
-  right: 100px;
-}
-.freezerTrigger[aria-pressed="true"] {
-  color: var(--buttonText);
-  background: var(--text);
-  border-color: var(--text);
-  font-weight: var(--fontRowLabelWeight);
-}
-.serviceStrip {
-  position: fixed;
-  z-index: 8;
-  left: 8px;
-  right: 8px;
-  top: 8px;
-  display: flex;
-  align-items: center;
-  gap: var(--spaceRow);
-  flex-wrap: wrap;
-  min-height: 44px;
-  padding: 7px 10px;
-  color: var(--textMuted);
-  background: var(--panel);
-  border: 1px solid var(--borderSoft);
-  border-radius: var(--radiusSmall);
-  font-size: var(--fontSecondarySize);
-}
-.serviceStrip div {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 3px 10px;
-}
-.serviceStrip strong {
-  color: var(--text);
-}
-.serviceStrip button {
-  flex: none;
-  padding: 5px 8px;
-  color: var(--buttonText);
-  background: var(--text);
-  border: 1px solid var(--text);
-  border-radius: var(--radiusSmall);
-  cursor: pointer;
-}
-.serviceStrip button:disabled {
-  opacity: 0.55;
-  cursor: default;
-}
-.workspaceScope {
-  position: static;
-  z-index: 8;
-  left: 14px;
-  bottom: 12px;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  max-width: 100%;
-}
-.workspaceControls {
-  display: contents;
-}
-.workspaceControls:has(> .revealCleared) {
-  position: absolute;
-  z-index: 8;
-  left: 14px;
-  bottom: calc(68px + var(--chromePagerSpace, 0px));
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  max-width: calc(100% - 180px);
-}
-.workspaceControls:has(> .revealCleared) > .workspaceScope,
-.workspaceControls:has(> .revealCleared) > .revealCleared {
-  position: static;
-}
-.workspaceScope select,
-.workspaceScope button,
-.serviceRecap > summary {
-  max-width: 100%;
-  min-height: 44px;
-  padding: 5px 11px;
-  border: 1px solid var(--borderSoft);
-  border-radius: var(--radiusSmall);
-  color: var(--textMuted);
-  background: var(--panelSoft);
-  font-size: var(--fontSecondarySize);
-  cursor: pointer;
-}
-.workspaceScope button,
-.serviceRecap > summary {
-  color: var(--text);
-}
-.emptyPill,
-.revealCleared {
+.emptyPill {
   position: absolute;
   z-index: 8;
   padding: 11px 18px;
   color: var(--textWarm);
-  background: var(--panelSoft);
+  background: var(--sheet, var(--panel));
   border: 1px solid var(--borderSoft);
   border-radius: var(--radiusControl);
   box-shadow: var(--shadowSmall);
   font-size: var(--fontRowLabelSize);
-}
-.emptyPill {
   left: 50%;
   bottom: 18%;
   transform: translateX(-50%);
-}
-.revealCleared {
-  left: 14px;
-  bottom: 12px;
-  cursor: pointer;
 }
 .demoPlacard {
   position: absolute;
   z-index: 8;
   left: 8px;
   top: 64px;
-  width: 196px;
-  max-height: calc(100dvh - 240px);
-  overflow-y: auto;
+  width: var(--signWidth);
   padding: 8px 10px;
   color: var(--text);
-  background: var(--buttonText);
-  border: 1px solid var(--borderSoft);
-  border-radius: var(--radiusSmall);
 }
-.demoPlacard h2 {
+.demoPlacard h2,
+.demoPlacard > button > span:first-child {
   margin: 0;
   font: 700 12px var(--fontWorld);
   letter-spacing: 1px;
 }
-.demoPlacard hr {
-  height: 2px;
-  margin: 8px 0;
-  border: 0;
-  background: var(--text);
-}
 .demoPlacard p {
-  margin: 0;
+  margin: 4px 0 0;
   color: var(--textWarm);
   font-size: 11.5px;
   line-height: 1.45;
 }
-.demoPlacard small {
-  display: block;
-  margin-top: 7px;
-  color: var(--tertiary);
-  font-size: 10px;
-  letter-spacing: 0.5px;
+.demoPlacard[data-preview="false"] {
+  padding: 0;
+}
+.demoPlacard > button {
+  display: grid;
+  width: 100%;
+  min-height: 44px;
+  grid-template-columns: 1fr auto;
+  align-items: center;
+  padding: 8px;
+  gap: 4px;
+  border: 0;
+  text-align: left;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.demoPlacard > button > span:last-child,
+.demoReason {
+  color: var(--textWarm);
+  font-size: 12px;
+}
+.demoReason {
+  grid-area: 2 / 1 / auto / -1;
+}
+.demoPlacard > button > span:last-child {
+  font-weight: 600;
+}
+#source-help {
+  width: min(340px, calc(100vw - 24px));
+  max-height: calc(100dvh - 24px);
+  padding: var(--spacePanel);
+  color: var(--text);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radiusControl);
+  box-shadow: var(--shadow);
+  overflow-wrap: anywhere;
+  font-size: 14px;
+}
+#source-help p {
+  font-size: 13px;
+}
+#source-help button {
+  min-height: 44px;
+  margin-top: 12px;
+  padding: 0 16px;
+  color: var(--buttonText);
+  background: var(--text);
+  border: none;
+  border-radius: var(--radiusSmall);
+  cursor: pointer;
 }
 .visualTuiFigure {
   position: absolute;
@@ -650,90 +597,128 @@ summary:focus-visible {
   margin: 0;
   padding: 7px;
   overflow: hidden;
-  background: var(--panelSoft);
-  border: 1px solid var(--border);
-  border-radius: var(--radiusSmall);
-  box-shadow: var(--shadowPlacard);
   pointer-events: auto;
 }
 .visualExplorer {
   position: absolute;
   z-index: 8;
-  top: 64px;
-  left: 212px;
-  width: min(440px, calc(100vw - 228px));
-  max-height: calc(100dvh - 240px);
+  top: 8px;
+  right: 8px;
+  width: min(340px, calc(100vw - 24px - var(--signWidth)));
+  max-height: calc(100dvh - 136px);
   overflow: auto;
   padding: 7px 9px;
   color: var(--textMuted);
-  background: var(--panelSoft);
-  border: 1px solid var(--borderSoft);
-  border-radius: var(--radiusSmall);
   font-size: var(--fontSecondarySize);
   pointer-events: auto;
 }
 .visualExplorer p {
-  margin: 0 0 6px;
+  margin: 0 40px 4px 0;
   line-height: 16px;
+  min-height: 40px;
 }
 .visualExplorer strong {
   color: var(--text);
 }
-.visualExplorer summary {
-  display: flex;
-  min-height: 44px;
-  align-items: center;
-  color: var(--text);
-  cursor: pointer;
-  font-weight: bold;
-  pointer-events: auto;
-}
-.visualExplorer details > div {
-  display: grid;
-  gap: 4px;
-  margin-top: 6px;
-}
 .visualExplorer form,
 .visualExplorer label,
-.visualExplorer nav,
 .visualExplorerActions {
   display: flex;
   align-items: center;
   gap: 6px;
 }
-.visualExplorer form,
-.visualExplorerActions {
-  flex-wrap: wrap;
+.visualExplorer form {
+  margin-top: 4px;
 }
 .visualExplorer label {
+  min-width: 0;
   color: var(--secondary);
 }
-.visualExplorer select,
-.visualExplorer button {
+.visualExplorer label:first-child {
+  flex: 1;
+}
+.visualExplorer :is(select, button, a) {
   min-height: 44px;
+  min-width: 44px;
   padding: 3px 6px;
   color: var(--text);
+  font: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.visualExplorer :is(select, button) {
   background: var(--panel);
   border: 1px solid var(--border);
   border-radius: var(--radiusSmall);
-  font: inherit;
 }
 .visualExplorer select {
   height: 44px;
+  min-width: 0;
+  width: 100%;
 }
-.visualExplorer button,
-.visualExplorer a {
-  cursor: pointer;
-}
-.visualExplorer nav {
-  justify-content: end;
+.visualExplorer select[name="agents"] {
+  width: 52px;
 }
 .visualExplorer a {
   display: flex;
-  min-height: 44px;
   align-items: center;
-  padding: 3px 6px;
-  color: var(--text);
+  justify-content: center;
+}
+.visualExplorer[data-minimized="false"] .explorerMinimize {
+  position: absolute;
+  right: 2px;
+  top: 2px;
+  border-color: transparent;
+  background: transparent;
+  font-size: 16px;
+}
+.visualExplorer[data-minimized="true"] {
+  width: auto;
+  padding: 0;
+  border: none;
+  overflow: visible;
+}
+@media (max-width: 1199px), (max-height: 639px) {
+  .visualExplorer[data-minimized="false"] {
+    top: 64px;
+    background: var(--panel);
+  }
+}
+@media (max-width: 600px) {
+  .visualExplorer {
+    top: 64px;
+    font-size: 11px;
+    padding: 4px;
+  }
+  .visualExplorer p {
+    line-height: 14px;
+    min-height: 44px;
+  }
+  .visualExplorer label {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 2px;
+  }
+  .visualExplorer form,
+  .visualExplorerActions {
+    gap: 4px;
+    justify-content: space-between;
+  }
+  .visualExplorer form {
+    align-items: end;
+  }
+  .visualExplorer :is(button, select, a) {
+    padding: 3px;
+  }
+  .visualExplorer[data-minimized="true"] button {
+    width: min(70px, calc(22vw - 8px));
+  }
+}
+@media (min-width: 1200px) and (min-height: 640px) {
+  /* The serving counter can span 52% of the viewport. */
+  .visualExplorer {
+    width: min(340px, calc(24vw - 12px));
+  }
 }
 .visualTuiFigure video {
   display: block;
@@ -747,14 +732,6 @@ summary:focus-visible {
   color: var(--secondary);
   font-size: var(--fontSecondarySize);
   line-height: 1.3;
-}
-.visualTuiDescription {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  margin: -1px;
-  overflow: hidden;
-  clip-path: inset(50%);
 }
 .visualTuiControls {
   display: flex;
@@ -793,8 +770,10 @@ summary:focus-visible {
   background: var(--scrim);
 }
 .disconnectCard {
-  width: 340px;
-  padding: 26px 30px;
+  width: min(340px, calc(100vw - 24px));
+  max-height: calc(100dvh - 24px);
+  overflow-y: auto;
+  padding: 22px 24px;
   color: var(--text);
   background: var(--panel);
   border: 1px solid var(--border);
@@ -836,37 +815,11 @@ summary:focus-visible {
   font-size: 12px;
   line-height: 1.5;
 }
-.firstHint {
-  position: absolute;
-  z-index: 9;
-  left: 50%;
-  top: 64px;
-  bottom: auto;
-  max-width: calc(100vw - 16px);
-  width: max-content;
-  transform: translateX(-50%);
-  padding: 7px 10px;
-  color: var(--textWarm);
-  background: var(--panelSoft);
-  border-radius: var(--radiusSmall);
-  font-size: 12px;
-}
-.firstHint button {
-  margin-left: 8px;
-  border: 0;
-  color: var(--text);
-  background: transparent;
-  text-decoration: underline;
-  cursor: pointer;
-}
-.appShell:has(.kitchenPager) .firstHint {
-  bottom: auto;
-}
 .statsOverlay {
   position: absolute;
   z-index: 40;
-  top: 10px;
-  left: 10px;
+  bottom: calc(8px + var(--chromePagerSpace, 0px));
+  left: 8px;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -883,6 +836,7 @@ summary:focus-visible {
 .statsOverlay b {
   color: var(--tungsten);
 }
+.visualTuiDescription,
 .liveRegion {
   position: absolute;
   width: 1px;
@@ -891,15 +845,7 @@ summary:focus-visible {
   overflow: hidden;
   clip-path: inset(50%);
 }
-.stationA11yMirror {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  margin: -1px;
-  overflow: hidden;
-  clip-path: inset(50%);
-}
-.stationA11yMirror button {
+.stationA11yMirror.visuallyHidden button {
   position: absolute;
   width: 1px;
   height: 1px;
@@ -909,21 +855,19 @@ summary:focus-visible {
 .freezerInspector {
   position: absolute;
   z-index: 12;
-  right: 14px;
-  bottom: calc(68px + var(--chromePagerSpace, 0px));
+  left: 8px;
+  bottom: 8px;
   display: flex;
   flex-direction: column;
   gap: 2px;
-  width: min(280px, calc(100vw - 28px));
-  max-height: min(40vh, 320px);
+  width: 280px;
+  /* Use the floor below the scene's last clickable cook. */
+  max-height: max(58px, calc(var(--freezerListSpace) - 16px));
   min-width: 0;
   overflow-x: hidden;
   overflow-y: auto;
   padding: 6px;
   color: var(--text);
-  background: var(--panelSoft);
-  border: 1px solid var(--borderSoft);
-  border-radius: var(--radiusControl);
 }
 .freezerInspector p {
   margin: 0;
@@ -958,41 +902,42 @@ summary:focus-visible {
   z-index: 12;
   left: 50%;
   bottom: 8px;
-  display: grid;
-  gap: 4px;
-  justify-items: center;
-  max-width: calc(100vw - 16px);
-  padding: 6px 8px;
   transform: translateX(-50%);
-  color: var(--text);
-  background: var(--panelSoft);
-  border: 1px solid var(--borderSoft);
-  border-radius: var(--radiusControl);
-  box-shadow: var(--shadowSmall);
-  font-size: var(--fontSecondarySize);
-  text-align: center;
-}
-.kitchenPager div {
   display: flex;
   align-items: center;
-  gap: 8px;
+  max-width: calc(100vw - 16px);
+  padding: 1px;
+  color: var(--text);
+  font-size: var(--fontSecondarySize);
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.kitchenPager div {
+  display: grid;
+  gap: 1px;
+  width: min(215px, calc(100vw - 110px));
+}
+.kitchenPager span {
+  color: var(--secondary);
+  font-size: 11px;
 }
 .kitchenPager button {
-  min-width: 44px;
-  min-height: 44px;
-  padding: 4px 7px;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  font-size: 24px;
   color: var(--text);
-  background: var(--panel);
-  border: 1px solid var(--border);
+  background: transparent;
+  border: 0;
   border-radius: var(--radiusSmall);
   cursor: pointer;
+}
+.kitchenPager button:hover:enabled {
+  background: var(--chip);
 }
 .kitchenPager button:disabled {
   color: var(--tertiary);
   cursor: default;
-}
-.kitchenPager span {
-  white-space: nowrap;
 }
 @keyframes blink {
   50% {
@@ -1008,91 +953,57 @@ summary:focus-visible {
     animation: none;
   }
 }
-:where(.appShell[data-pager-layout="narrow"]) {
-  .kitchenPager {
-    left: 8px;
-    right: 8px;
-    bottom: 8px;
-    gap: 2px;
-    width: auto;
-    max-width: none;
-    padding: 4px 6px;
-    transform: none;
-  }
-  .kitchenPager div {
-    gap: 4px;
-  }
-  .kitchenPager button {
-    padding: 3px 5px;
-  }
-  .kitchenPager span {
-    white-space: normal;
-  }
-  .freezerInspector {
-    right: 8px;
-    bottom: calc(148px + var(--chromePagerSpace, 0px));
-    left: 8px;
-    width: auto;
-    max-height: 28vh;
-  }
-  .demoPlacard {
-    inset: 8px 8px auto;
-    width: auto;
-    padding: 7px 10px;
-    transform: none;
-    border-width: 2px;
-  }
-  .demoPlacard h2 {
-    font-size: 13px;
-  }
-  .demoPlacard hr {
-    margin: 4px 0;
-  }
+@media (max-width: 639px) {
   .demoPlacard p {
     font-size: 10px;
     line-height: 1.25;
   }
-  .demoPlacard small {
-    display: none;
-  }
 }
-:where(.appShell[data-pager-layout="short"]) {
-  .kitchenPager {
-    display: flex;
-    gap: 6px;
-    width: calc(100vw - 16px);
-    min-height: calc(var(--compactPagerReservedHeight) - 16px);
-    justify-content: center;
-  }
-  .kitchenPager div {
-    gap: 5px;
-  }
-  .kitchenPager button {
-    padding: 3px 5px;
-  }
-  &:has(.kitchenPager) .firstHint {
-    bottom: auto;
-  }
+.appShell:has(.canvasHost[hidden]) {
+  background: var(--chip);
 }
 .rendererFallback {
-  position: relative;
-  z-index: 10;
-  pointer-events: none;
-  margin: 4rem 1rem;
-  padding: 1rem;
-  color: var(--text);
-  background: var(--panel);
-  max-height: 70vh;
+  position: absolute;
+  left: 8px;
+  top: var(--overlayTop, 64px);
+  width: min(360px, calc(100vw - 16px));
+  max-height: calc(100dvh - var(--overlayTop, 64px) - 64px);
   overflow: auto;
+  background: var(--panel);
+  border-radius: var(--radiusControl);
+  font-size: var(--fontRowLabelSize);
 }
-.rendererFallback p,
+.rendererFallback p {
+  margin: var(--spaceRowSmall);
+  color: var(--secondary);
+}
 .rendererFallback button {
-  pointer-events: auto;
+  display: block;
+  width: 100%;
+  min-height: 44px;
+  padding: 8px var(--spaceRowSmall);
+  border: 0;
+  border-top: 1px solid var(--hairline);
+  color: inherit;
+  background: transparent;
+  font-weight: var(--fontRowLabelWeight);
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
 }
-/* The recap opens from the workspace controls: upward from the desktop
-   footer, downward from the narrow header. */
-:is(.workspaceScope, .workspaceControls):has(.serviceRecap[open]) {
-  z-index: 21;
+.rendererFallback button span {
+  display: block;
+  font-weight: normal;
+}
+.rendererFallback button:is(:hover, :focus) {
+  color: var(--buttonText);
+  background: var(--text);
+  outline-offset: -3px;
+}
+@media (width < 704px) {
+  .appShell:has(.panel) .rendererFallback {
+    max-height: 22dvh;
+  }
 }
 .serviceRecap > summary {
   display: flex;
@@ -1102,604 +1013,315 @@ summary:focus-visible {
 .serviceRecap > summary::-webkit-details-marker {
   display: none;
 }
+/* Leave the source and next blocked cook in view while reading the recap. */
+.appShell:has(.demoPlacard) {
+  --overlayTop: 134px;
+  --signSpace: calc(var(--signWidth) + 16px);
+}
 .serviceRecap > div {
   position: fixed;
   z-index: 21;
   bottom: calc(68px + var(--chromePagerSpace, 0px));
-  right: 356px;
-  width: min(560px, calc(100vw - 372px));
-  max-height: min(60vh, calc(100dvh - 150px - var(--chromePagerSpace, 0px)));
+  right: 8px;
+  width: min(560px, calc(100vw - 16px));
+  font-size: var(--fontSecondarySize);
+  max-height: min(70vh, calc(100dvh - var(--overlayTop, 64px) - 68px));
   display: flex;
   flex-direction: column;
   overflow-y: auto;
   padding: 0.75rem;
   color: var(--text);
-  background: var(--panel);
-  border: 1px solid var(--border);
-  border-radius: var(--radiusPanel);
-}
-@media (max-width: 960px) {
-  .serviceRecap > div {
-    right: 8px;
-    width: min(560px, calc(100vw - 16px));
-  }
 }
 .serviceRecap p {
-  margin: 0.5rem 0;
+  margin: 2px 0;
 }
-.serviceRecap .recapRows {
-  overflow-y: auto;
-  flex: 1 1 auto;
-  min-height: 80px;
-  max-width: 100%;
+.recapHeadline,
+.serviceRecap nav {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
 }
-.serviceRecap table {
+.recapHeadline strong {
+  font-size: 16px;
+  white-space: nowrap;
+}
+.serviceRecap :is(select, button) {
+  min-width: 44px;
+  height: 44px;
+  color: inherit;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radiusSmall);
+  cursor: pointer;
+}
+.recapHeadline select {
+  max-width: 38%;
+}
+.serviceRecap small,
+.recapStatus,
+.recapRows th span {
+  font: inherit;
+  font-weight: normal;
+  color: var(--secondary);
+}
+.serviceRecap small {
+  display: block;
+}
+.recapRows {
+  overflow: auto;
+  margin-top: 6px;
+  font-variant-numeric: tabular-nums;
+}
+.recapRows table {
   width: 100%;
   table-layout: fixed;
-  border-collapse: collapse;
+  border-spacing: 0;
   text-align: left;
 }
-.serviceRecap th,
-.serviceRecap td {
-  padding: 0.35rem;
-  border-bottom: 1px solid currentColor;
+.recapRows thead th {
+  position: sticky;
+  top: 0;
+  background: var(--panel);
+}
+.recapRows th,
+.recapRows td {
+  padding: 5px;
+  border-bottom: 1px solid var(--borderSoft);
   overflow-wrap: anywhere;
   vertical-align: top;
 }
-.recapGroup {
-  margin: 0;
+.recapRows th:nth-child(2) {
+  width: 40%;
 }
-.recapGroup div {
-  margin-bottom: 4px;
-}
-.recapGroup dt {
-  color: var(--secondary);
-}
-.recapGroup dd {
-  margin: 0;
+@media (max-height: 480px) {
+  .recapRows {
+    overflow: visible;
+  }
 }
 .chromeRail {
   position: fixed;
-  z-index: 8;
+  z-index: 13;
   inset: 0;
   pointer-events: none;
+  font-size: var(--fontSecondarySize);
+  font-variant-numeric: tabular-nums;
+  user-select: none;
 }
 .chromeRail > * {
   pointer-events: auto;
 }
-.chromeFooter {
-  position: absolute;
-  bottom: calc(8px + var(--chromePagerSpace, 0px));
-  left: 8px;
-  right: 8px;
+.serviceStrip,
+.chromeFooter,
+.workspaceScope,
+.chromeTools,
+.blockedAction {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+}
+.serviceStrip,
+.chromeFooter {
+  position: absolute;
+  gap: 4px;
+  max-width: calc(100vw - 16px);
+  padding: 2px;
+  background: var(--sheet, var(--panel));
+  border-radius: var(--radiusControl);
+  box-shadow: inset 0 0 0 1px var(--borderSoft);
+}
+.serviceStrip {
+  top: 8px;
+  left: 8px;
   gap: 8px;
-  padding: 2px 6px;
+  min-height: 44px;
+  max-width: calc(32vw - 22px);
+  white-space: nowrap;
+  color: var(--secondary);
+}
+.serviceTotals {
+  display: grid;
+  gap: 1px;
+  font-size: 11px;
+  padding-right: 8px;
+}
+.serviceTotals:not(:has(.chromeCount)) {
+  position: absolute;
+  padding: 0;
+}
+.serviceStrip:empty,
+.serviceStrip:not(:has(.blockedAction, .quietService, .chromeCount)) {
+  display: none;
+}
+.blockedAction {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 1px 10px;
+  padding: 4px 10px;
+  min-height: 44px;
+  font-weight: 500;
+  cursor: pointer;
+  border: 0;
+  border-radius: var(--radiusControl);
+  background: var(--text);
+  color: var(--buttonText);
+}
+.sourceLabel {
+  font-weight: 700;
+}
+.sourceLabel::after {
+  content: " ·";
+}
+.serviceStrip[data-demo="true"] .blockedAction {
+  color: var(--text);
+  background: var(--chip);
+}
+.serviceStrip[data-demo="true"] .blockedCount::before {
+  display: none;
+}
+.blockedIdentity small {
+  flex: none;
+  font-size: 0.85em;
+}
+.serviceStrip[data-demo="true"] .nextLabel kbd {
+  background: var(--panel);
+}
+.blockedCount,
+.blockedIdentity {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.blockedCount {
+  font-size: 11px;
+  font-weight: 600;
+}
+.blockedCount::before {
+  content: "!";
+  width: 14px;
+  line-height: 16px;
+  text-align: center;
+  background: var(--blocked);
+  color: var(--buttonText);
+  border-radius: 2px;
+}
+.blockedIdentity,
+.blockedIdentity > * {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.blockedIdentity {
+  grid-column: 1 / 3;
+  grid-row: 2;
+  font-size: 14px;
+}
+.blockedIdentity strong {
+  max-width: 15ch;
+}
+.blockedIdentity strong:not(:last-child)::after {
+  content: " ·";
+}
+.blockedIdentity span {
+  flex: none;
+  max-width: min(14ch, 50%);
+  direction: rtl;
+}
+.blockedTime {
+  grid-column: 2;
+  grid-row: 1;
+  font-size: 11px;
+  white-space: nowrap;
+  min-width: 7ch;
+  text-align: right;
+}
+.nextLabel {
+  grid-column: 3;
+  grid-row: 1 / 3;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 20px;
+}
+.nextLabel kbd {
+  margin-left: 3px;
+  display: inline-block;
+  padding: 2px 5px;
+  font-size: 11px;
+  color: var(--text);
+  background: var(--buttonText);
+  border-radius: 3px;
+}
+.blockedAction:hover kbd {
+  background: var(--chip);
+}
+.quietService {
+  color: var(--text);
+  padding: 0 8px;
+}
+.chromeFooter {
+  bottom: 8px;
+  right: 8px;
+}
+.workspaceScope {
+  gap: 4px;
+  padding-right: 4px;
+  border-right: 1px solid var(--borderSoft);
+  min-width: 0;
+}
+.revealCleared {
+  min-height: 44px;
+  flex-shrink: 0;
+  padding: 4px 8px;
+  color: var(--text);
+  background: var(--chip);
+  border: 0;
+  border-radius: var(--radiusSmall);
+  font-size: inherit;
+  font-weight: var(--fontRowLabelWeight);
+  cursor: pointer;
+}
+.revealCleared span {
+  display: block;
+  color: var(--secondary);
+  font-size: 11px;
+  font-weight: normal;
+}
+.workspaceScope select {
+  flex-shrink: 1;
+  max-width: min(25vw, 220px);
+  min-width: 44px;
+}
+.chromeTools > button,
+.serviceRecap > summary,
+.workspaceScope > :is(select, button) {
+  min-height: 44px;
+  min-width: 44px;
+  padding: 5px 10px;
+  color: var(--text);
+  background: transparent;
+  border: 0;
+  border-radius: var(--radiusSmall);
+  font-size: inherit;
+  cursor: pointer;
+}
+.chromeTools > button:hover,
+.serviceRecap > summary:hover,
+.serviceRecap[open] > summary,
+.workspaceScope select:hover {
+  background: var(--chip);
+}
+.chromeTools > .freezerTrigger[aria-pressed="true"],
+.workspaceScope > button.scopeElsewhere {
+  color: var(--buttonText);
+  background: var(--text);
+  font-weight: var(--fontRowLabelWeight);
 }
 .phoneLabel {
   display: none;
 }
-.chromeTools {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  padding: 2px;
-}
-.chromeTools > button {
-  min-height: 44px;
-  padding: 5px 11px;
-  color: var(--text);
-  background: transparent;
-  border: 1px solid var(--borderSoft);
-  border-radius: var(--radiusSmall);
-  font-size: var(--fontSecondarySize);
-  cursor: pointer;
-}
-.chromeCountEmpty {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip-path: inset(50%);
-}
-.workspaceScope > span {
-  font-size: var(--fontSecondarySize);
-}
-.workspaceScope > button {
-  border-color: var(--text);
-}
-.appShell:has(.kitchenPager) {
-  --chromePagerSpace: var(--pagerReservedHeight);
-}
-.appShell[data-pager-layout="short"]:has(.kitchenPager) {
-  --chromePagerSpace: var(--compactPagerReservedHeight);
-}
-.appShell:has(.kitchenPager) .firstHint {
-  bottom: auto;
-}
-:is(
-  .panel,
-  .serviceRecap > div,
-  .visualExplorer,
-  .visualTuiFigure,
-  .freezerInspector,
-  .demoPlacard,
-  .firstHint,
-  .kitchenPager
-) {
-  background: var(--panel);
-  border: 1px solid var(--borderSoft);
-  border-radius: var(--radiusSmall);
-  box-shadow: none;
-}
-@supports (
-  (backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))
-) {
-  :is(
-    .panel,
-    .serviceRecap > div,
-    .visualExplorer,
-    .visualTuiFigure,
-    .freezerInspector,
-    .demoPlacard,
-    .firstHint,
-    .kitchenPager
-  ) {
-    background: var(--surface);
-    backdrop-filter: blur(var(--surfaceBlur));
-    -webkit-backdrop-filter: blur(var(--surfaceBlur));
-  }
-}
-@media (prefers-reduced-transparency: reduce) {
-  :is(
-    .panel,
-    .serviceRecap > div,
-    .visualExplorer,
-    .visualTuiFigure,
-    .freezerInspector,
-    .demoPlacard,
-    .firstHint,
-    .kitchenPager
-  ) {
-    background: var(--panel);
-    backdrop-filter: none;
-    -webkit-backdrop-filter: none;
-  }
-}
-@media (max-width: 600px) {
-  .chromeRail {
-    inset: 8px 8px auto;
-    display: flex;
-    flex-wrap: nowrap;
-    align-items: center;
-    gap: 2px;
-    padding: 2px;
-    background: var(--panel);
-    border-radius: var(--radiusSmall);
-    font-size: 11px;
-    pointer-events: auto;
-  }
-  .chromeFooter {
-    position: static;
-    display: flex;
-    flex: 1;
-    min-width: 0;
-    gap: 2px;
-    padding: 0;
-    background: transparent;
-    border: 0;
-    backdrop-filter: none;
-  }
-  .serviceStrip {
-    position: static;
-    flex: none;
-    flex-wrap: nowrap;
-    gap: 2px;
-    padding: 0;
-    min-height: 0;
-    font-size: 11px;
-    border: 0;
-    background: transparent;
-    backdrop-filter: none;
-  }
-  .phoneLabel {
-    display: inline;
-  }
-  .desktopLabel {
-    display: none;
-  }
-  .oldestBlocked,
-  .chromeCount,
-  .scopeQualifier {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip-path: inset(50%);
-  }
-  .blockedCount strong {
-    font-size: 0;
-  }
-  .blockedCount strong::after {
-    content: "!";
-    font-size: 11px;
-  }
-  .quietService {
-    max-width: 58px;
-    font-size: 10px;
-  }
-  .serviceStrip button {
-    min-height: 44px;
-    padding: 3px;
-  }
-  .workspaceScope {
-    flex-wrap: nowrap;
-    gap: 0;
-    border: 0;
-  }
-  .workspaceScope select {
-    width: 44px;
-    padding: 2px;
-    font-size: 10px;
-  }
-  .workspaceScope > button {
-    max-width: 44px;
-    padding: 2px;
-    font-size: 9px;
-  }
-  .chromeTools {
-    gap: 0;
-    padding: 0;
-    border: 0;
-  }
-  .chromeTools > button,
-  .serviceRecap > summary {
-    padding: 3px;
-    font-size: 10px;
-    border: 0;
-    background: transparent;
-  }
-  .settingsPanel,
-  .serviceRecap > div,
-  .visualTuiFigure[data-expanded="true"] {
-    top: 64px;
-    bottom: auto;
-    max-height: calc(100dvh - 136px - var(--chromePagerSpace, 0px));
-  }
-  .chromeLayer:has(.serviceRecap[open]) .settingsPanel {
-    --panelMaxHeight: calc((100dvh - 216px - var(--chromePagerSpace, 0px)) / 2);
-    max-height: var(--panelMaxHeight);
-  }
-  .chromeLayer:has(.settingsPanel) .serviceRecap > div {
-    top: calc(200px + (100dvh - 216px - var(--chromePagerSpace, 0px)) / 2);
-    max-height: calc((100dvh - 216px - var(--chromePagerSpace, 0px)) / 2);
-  }
-  .firstHint,
-  .appShell:has(.kitchenPager) .firstHint {
-    top: auto;
-    bottom: calc(var(--chromePagerSpace, 0px) + 24px);
-  }
-  .demoPlacard {
-    top: 64px;
-    max-height: 100px;
-  }
-  .freezerInspector {
-    top: 172px;
-    bottom: auto;
-    max-height: min(24vh, 150px);
-  }
-  .visualExplorer {
-    top: 248px;
-    left: 8px;
-    width: calc(100vw - 16px);
-    max-height: calc(100dvh - 264px - var(--chromePagerSpace, 0px));
-  }
-}
-@media (max-width: 1199px), (max-height: 639px) {
-  .appShell:has(.visualExplorer) {
-    position: relative;
-    overflow-y: auto;
-  }
-  .appShell:has(.visualExplorer) .chromeLayer {
-    position: absolute;
-    bottom: auto;
-    height: max(640px, 100dvh);
-  }
-  .appShell:has(.visualExplorer) .chromeRail {
-    position: absolute;
-  }
-  .appShell:has(.visualExplorer) .serviceStrip {
-    position: absolute;
-  }
-  .appShell:has(.visualExplorer) .kitchenPager {
-    position: absolute;
-    top: calc(max(640px, 100dvh) - var(--chromePagerSpace));
-    bottom: auto;
-  }
-  .visualExplorer {
-    top: calc(max(640px, 100dvh) + 80px);
-    left: 8px;
-    right: 8px;
-    width: auto;
-    max-height: 280px;
-  }
-}
-@media (max-width: 600px) {
-  .appShell:has(.visualExplorer) .serviceStrip {
-    position: static;
-  }
-}
-/* Revealing hidden plated cooks qualifies the current scope, so it hangs
-   on the wall just under the top bar, clear of the stations below. */
-.modeControls:has(> .revealCleared) {
-  top: 64px;
-  right: 8px;
-  bottom: auto;
-  left: auto;
-  z-index: 9;
-  max-width: calc(100vw - 16px);
-}
-/* Wherever it fits beside the kitchen, the playground intro is sized to its
-   content in the top-right corner: no inner scrollbar and no page scroll. */
-@media (min-width: 1200px) and (min-height: 640px) {
-  .visualExplorer {
-    top: 8px;
-    right: 8px;
-    left: auto;
-    width: 360px;
-    max-height: none;
-    overflow: visible;
-  }
-}
-
-/* Minimal rails. The pixel kitchen is the interface; the rails are quiet
-   signage over it. Their frosted surface lives on ::before so the rails
-   themselves never carry a filter (a filtered ancestor would become the
-   containing block for the fixed Recap panel). */
-.serviceStrip,
-.chromeFooter {
-  isolation: isolate;
-  background: transparent;
-  border: 0;
-}
-.serviceStrip::before,
-.chromeFooter::before {
-  content: "";
-  position: absolute;
-  z-index: -1;
-  inset: 0;
-  background: var(--panel);
-  border: 1px solid var(--borderSoft);
-  border-radius: var(--radiusControl);
-}
-@supports (
-  (backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))
-) {
-  .serviceStrip::before,
-  .chromeFooter::before {
-    background: var(--surface);
-    backdrop-filter: blur(var(--surfaceBlur));
-    -webkit-backdrop-filter: blur(var(--surfaceBlur));
-  }
-}
-@media (prefers-reduced-transparency: reduce) {
-  .serviceStrip::before,
-  .chromeFooter::before {
-    background: var(--panel);
-    backdrop-filter: none;
-    -webkit-backdrop-filter: none;
-  }
-}
-/* Literal labels stay for assistive tech; the eye gets kitchen shorthand. */
-.serviceStrip :is(.blockedCount, .oldestBlocked, .chromeCount) > strong {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip-path: inset(50%);
-  white-space: nowrap;
-}
-.serviceStrip {
-  right: auto;
-  max-width: calc(100vw - 16px);
-  gap: 14px;
-  padding: 0 6px 0 12px;
-  color: var(--text);
-}
-.blockedCount {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-weight: var(--fontRowLabelWeight);
-  color: var(--text);
-}
-.blockedCount::before {
-  content: "";
-  width: 8px;
-  height: 8px;
-  background: var(--blocked);
-  border-radius: 1px;
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--blocked) 22%, transparent);
-}
-.blockedCount::after {
-  content: "waiting at the pass" / "";
-}
-.oldestBlocked {
-  color: var(--secondary);
-}
-.oldestBlocked::before {
-  content: "longest " / "";
-}
-.chromeCount {
-  color: var(--secondary);
-}
-.chromeCount[data-count="working"]::after {
-  content: " cooking" / "";
-}
-.chromeCount[data-count="plated"]::after {
-  content: " plated" / "";
-}
-.chromeCount[data-count="unknown"]::after {
-  content: " unseen" / "";
-}
-.quietService {
-  color: var(--secondary);
-}
-.serviceStrip button {
-  min-height: 32px;
-  padding: 4px 10px;
-  border-radius: var(--radiusSmall);
-}
-.chromeFooter {
-  left: auto;
-  right: 8px;
-  gap: 4px;
-  padding: 0 4px;
-  max-width: calc(100vw - 16px);
-}
-.chromeFooter .workspaceControls {
-  display: flex;
-}
-.chromeFooter .workspaceScope {
-  padding-right: 6px;
-  border-right: 1px solid var(--borderSoft);
-}
-.chromeFooter .workspaceScope select {
-  border-color: transparent;
-  background-color: transparent;
-}
-.chromeTools > button,
-.chromeTools .serviceRecap > summary {
-  border: 0;
-  background: transparent;
-}
-:is(.chromeTools > button, .chromeTools .serviceRecap > summary):hover {
-  background: var(--chip);
-}
-.chromeTools .serviceRecap[open] > summary {
-  background: var(--chip);
-}
-.chromeTools .freezerTrigger[aria-pressed="true"] {
-  color: var(--buttonText);
-  background: var(--text);
-}
-/* Text-heavy panels need a calmer surface than the rails to stay readable
-   over a busy kitchen. */
-@supports (
-  (backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))
-) {
-  :is(.panel, .serviceRecap > div, .freezerInspector, .visualExplorer) {
-    background: var(--panelSoft);
-  }
-}
-@media (prefers-reduced-transparency: reduce) {
-  :is(.panel, .serviceRecap > div, .freezerInspector, .visualExplorer) {
-    background: var(--panel);
-  }
-}
-.serviceRecap > div {
-  right: 8px;
-  width: min(560px, calc(100vw - 16px));
-}
-@media (max-width: 600px) {
-  .serviceStrip::before,
-  .chromeFooter::before {
-    display: none;
-  }
-  .chromeRail {
-    isolation: isolate;
-    background: transparent;
-  }
-  .chromeRail::before {
-    content: "";
-    position: absolute;
-    z-index: -1;
-    inset: 0;
-    background: var(--panel);
-    border: 1px solid var(--borderSoft);
-    border-radius: var(--radiusControl);
-  }
-  .serviceStrip {
-    max-width: none;
-    padding: 0;
-  }
-  .blockedCount strong::after {
-    content: none;
-  }
-  .blockedCount::after {
-    content: none;
-  }
-  .chromeFooter {
-    max-width: none;
-  }
-  .chromeFooter .workspaceScope {
-    padding-right: 0;
-    border-right: 0;
-  }
-}
-.serviceRecap > div {
-  font-size: var(--fontSecondarySize);
-}
-.chromeTools > .freezerTrigger[aria-pressed="true"],
-.chromeTools > .freezerTrigger[aria-pressed="true"]:hover {
-  color: var(--buttonText);
-  background: var(--text);
-}
-.settingsPanel > small[role="status"] {
-  display: block;
-  margin-top: -6px;
-  padding: 0 var(--spacePanel) var(--spaceRowSmall);
-  color: var(--secondary);
-  font-size: var(--fontSecondarySize);
-}
-/* On phones "blocked elsewhere" collapses to a badge on the scope control;
-   its accessible name stays literal. */
-.scopeElsewhere .phoneLabel {
-  color: var(--buttonText);
-}
-@media (max-width: 600px) {
-  .workspaceScope > button.scopeElsewhere {
-    min-width: 32px;
-    max-width: none;
-    padding: 2px 6px;
-    color: var(--buttonText);
-    background: var(--blocked);
-    border-color: var(--blocked);
-    font-size: 11px;
-    font-weight: var(--fontRowLabelWeight);
-  }
-}
-/* In the freezer, the ended-chefs drawer owns the bottom-right corner, so an
-   opened Recap sits beside it on wide screens and above it otherwise. The
-   rail also paints above the drawer so nothing it opens is obscured. */
-.chromeRail {
-  z-index: 13;
-}
-.appShell:has(.freezerInspector) .serviceRecap > div {
-  right: calc(14px + min(280px, calc(100vw - 28px)) + 8px);
-  width: min(560px, calc(100vw - 316px));
-}
-@media (max-width: 960px) {
-  .appShell:has(.freezerInspector) .serviceRecap > div {
-    right: 8px;
-    width: min(560px, calc(100vw - 16px));
-    bottom: calc(68px + var(--chromePagerSpace, 0px) + min(40vh, 320px) + 8px);
-    max-height: calc(
-      100dvh - 150px - var(--chromePagerSpace, 0px) - min(40vh, 320px)
-    );
-  }
-}
-@media (max-width: 600px) {
-  .appShell:has(.freezerInspector) .serviceRecap > div {
-    top: calc(172px + min(24vh, 150px) + 8px);
-    bottom: auto;
-    max-height: calc(
-      100dvh - 188px - min(24vh, 150px) - var(--chromePagerSpace, 0px)
-    );
-  }
-}
+.chromeCountEmpty,
 .visuallyHidden {
   position: absolute;
   width: 1px;
@@ -1708,53 +1330,248 @@ summary:focus-visible {
   clip-path: inset(50%);
   white-space: nowrap;
 }
-.visualExplorer form {
-  margin-top: 4px;
-}
-.visualExplorer form select {
-  min-width: 64px;
-}
-@media (min-width: 1200px) and (min-height: 640px) {
-  .visualExplorer form {
-    flex-wrap: nowrap;
+@media (min-width: 601px) {
+  .kitchenPager {
+    left: 8px;
+    transform: none;
+  }
+  .appShell:has(.kitchenPager, .freezerInspector) .chromeFooter {
+    max-width: calc(100vw - 332px);
   }
 }
-.visualExplorer form label {
-  flex: 1 1 auto;
-  min-width: 0;
+@media (max-width: 1040px) {
+  .revealCleared {
+    position: fixed;
+    top: 8px;
+    right: 8px;
+    background: var(--panel);
+  }
+  .revealCleared span {
+    display: none;
+  }
+  .nextLabel kbd {
+    display: none;
+  }
 }
-.visualExplorer form select {
-  flex: 1 1 auto;
-  min-width: 0;
+@media (max-width: 760px) {
+  .desktopLabel {
+    display: none;
+  }
+  .phoneLabel {
+    display: inline;
+  }
+  .chromeTools > button,
+  .serviceRecap > summary,
+  .workspaceScope > :is(select, button) {
+    padding-inline: 4px;
+    font-size: 11px;
+  }
+  .workspaceScope select {
+    width: 0;
+    flex: 1;
+  }
+  .workspaceScope {
+    flex: 1;
+    padding: 0;
+    gap: 0;
+    border: 0;
+  }
 }
-.visualExplorer {
-  position: absolute;
+@media (min-width: 601px) and (max-width: 960px) {
+  .serviceStrip:has(.blockedAction, .quietService) .serviceTotals {
+    position: absolute;
+    clip-path: inset(50%);
+  }
+  .blockedIdentity {
+    font-size: 12px;
+  }
+  .blockedTime,
+  .blockedCount::before {
+    display: none;
+  }
 }
-.visualExplorer p {
-  padding-right: 40px;
+@media (max-width: 600px) {
+  .appShell:has(.kitchenPager) {
+    --chromePagerSpace: var(--pagerReservedHeight);
+  }
+  .chromeRail {
+    inset: 8px 8px auto;
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    background: var(--panel);
+    border-radius: var(--radiusControl);
+    box-shadow: inset 0 0 0 1px var(--borderSoft);
+    font-size: 11px;
+    pointer-events: auto;
+  }
+  .chromeFooter,
+  .serviceStrip {
+    position: static;
+    gap: 2px;
+    padding: 0;
+    background: transparent;
+    box-shadow: none;
+    max-width: none;
+  }
+  .chromeFooter {
+    flex: 1;
+    justify-content: space-between;
+  }
+  .workspaceScope {
+    flex-basis: auto;
+  }
+  .workspaceScope select {
+    max-width: 140px;
+  }
+  .chromeTools > button,
+  .serviceRecap > summary,
+  .workspaceScope > :is(select, button) {
+    font-size: 11px;
+    padding: 3px;
+  }
+  .chromeTools button .phoneLabel {
+    font-size: 14px;
+  }
+  .chromeTools:has([aria-label="Terminal view"]) button:not(.freezerTrigger) {
+    min-width: 32px;
+  }
+  .workspaceScope > button.scopeElsewhere {
+    font-size: 10px;
+    padding: 2px 4px;
+  }
+  .blockedTime {
+    display: none;
+  }
+  .appShell:has(.revealCleared) {
+    --overlayTop: 116px;
+  }
+  .revealCleared {
+    top: 64px;
+    max-width: calc(25vw - 16px);
+    padding: 3px;
+  }
+  .serviceTotals {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .serviceStrip {
+    min-width: 0;
+    flex: 0 1 auto;
+  }
+  .serviceStrip:has(.blockedAction) {
+    flex-basis: 166px;
+    container-type: inline-size;
+  }
+  .quietService {
+    padding-left: 5px;
+  }
+  .blockedAction {
+    width: 100%;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 0 4px;
+    padding: 4px 6px;
+    text-align: left;
+  }
+  .blockedIdentity {
+    font-size: 11px;
+    grid-column: 1;
+    gap: 2px;
+  }
+  @container (width < 132px) {
+    .blockedIdentity strong:not(:last-child) {
+      display: none;
+    }
+    .blockedIdentity span {
+      flex-shrink: 1;
+      max-width: 100%;
+    }
+  }
+  @container (width < 100px) {
+    .blockedIdentity {
+      flex-direction: column;
+      align-items: start;
+      gap: 0;
+    }
+    .blockedAction {
+      grid-template-columns: minmax(0, 1fr);
+      padding-inline: 3px;
+    }
+    .sourceLabel,
+    .nextLabel {
+      display: none;
+    }
+  }
+  .nextLabel {
+    grid-column: 2;
+  }
+  .blockedCount {
+    font-size: 10px;
+    gap: 2px;
+  }
+  .blockedCount::before,
+  .quietService .sourceLabel {
+    display: none;
+  }
+  .serviceStrip[data-demo="true"] .quietService .sourceLabel {
+    display: inline;
+  }
+  .settingsPanel,
+  .visualTuiFigure[data-expanded="true"] {
+    top: 64px;
+    bottom: auto;
+    max-height: calc(100dvh - 136px - var(--chromePagerSpace, 0px));
+  }
+  .serviceRecap > div {
+    top: var(--overlayTop, 64px);
+    bottom: auto;
+    max-height: calc(
+      100dvh - var(--overlayTop, 64px) - 8px - var(--chromePagerSpace, 0px)
+    );
+  }
+  .freezerInspector {
+    right: 8px;
+    width: auto;
+  }
 }
-.visualExplorerActions .explorerMinimize {
-  position: absolute;
-  top: 2px;
-  right: 2px;
-  width: 44px;
-  border-color: transparent;
-  background: transparent;
+
+/* The center of the counter belongs to the blocked cooks. */
+@media (max-width: 760px), (max-height: 480px) {
+  .demoReason {
+    display: none;
+  }
+  .demoPlacard > button {
+    grid-template-columns: 1fr;
+  }
+  .demoPlacard[data-preview="true"],
+  .demoPlacard > button {
+    padding: 4px 2px;
+    text-align: center;
+  }
+}
+@media (max-width: 639px) {
+  .demoPlacard h2,
+  .demoPlacard > button > span:first-child {
+    font-size: 9px;
+    line-height: 1.25;
+    letter-spacing: 0;
+  }
+}
+
+.settingsPanel > small[role="status"] {
+  display: block;
+  margin-top: -6px;
+  padding: 0 var(--spacePanel) var(--spaceRowSmall);
   color: var(--secondary);
-  font-size: 16px;
+  font-size: var(--fontSecondarySize);
 }
-.visualExplorer[data-minimized="true"] {
-  min-height: 48px;
-  min-width: 48px;
-}
-.visualExplorer button,
-.visualExplorer a {
-  white-space: nowrap;
-}
-.visualExplorer form label:has(select[name="agents"]) {
-  flex: 0 0 auto;
-}
-.visualExplorer form select[name="agents"] {
-  flex: 0 0 64px;
-  width: 64px;
+/* Keep the list mounted while a tool occupies the same space. */
+@media (width <= 960px) {
+  .appShell[data-panel] :is(.freezerInspector, .rendererFallback) {
+    display: none;
+  }
 }
